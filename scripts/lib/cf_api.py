@@ -105,7 +105,7 @@ class CloudflareClient:
         if not interactive_login:
             raise RuntimeError(
                 "尚未登录 Cloudflare！请运行下面命令，在弹出的浏览器页面点一下 Allow（允许）即可：\n"
-                f"  {' '.join(self._cli_base)} auth login"
+                "  npx -y cf auth login"
             )
 
         print("正在打开 Cloudflare 浏览器一键授权链接，请在弹出的网页中点击 Allow（允许）...")

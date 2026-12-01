@@ -10,11 +10,13 @@
 
 核心安全机制：
   - 全程对老主机【只读】，不删除、不改写老主机任何文件与数据库；
-  - 从老主机读取 wp-config.php 中的数据库凭据，流式 mysqldump 压缩直传至新 VPS；
+  - 通过 base64 投递标准 PHP 解析器读取老主机 wp-config.php（兼容单/双引号、host:port 与 Unix socket），
+    流式 mysqldump 压缩直传至新 VPS；
   - 用 rsync / tar 管道把 wp-content 直接同步到新 VPS；
   - 自动导入新 VPS 的 MariaDB 容器、同步表前缀并修复文件属主为 www-data。
 """
 import argparse
+import base64
 import shlex
 import sys
 from pathlib import Path
@@ -24,6 +26,60 @@ from lib.config import load_config
 from lib.ssh_client import RemoteSSH
 
 MIGRATION_KEY = "/root/.ssh/wp_migrate_ed25519"
+
+# 兼容单/双引号、host:port 与 Unix socket 的通用只读数据库导出脚本（通过 base64 传给远端 php，零引号转义风险）
+REMOTE_DUMP_PHP = r"""<?php
+$c = file_get_contents('wp-config.php');
+if ($c === false) { fwrite(STDERR, "cannot read wp-config.php\n"); exit(1); }
+$get = function($key) use ($c) {
+    if (preg_match('/define\s*\(\s*[\'"]' . preg_quote($key, '/') . '[\'"]\s*,\s*[\'"]([^\'"]*)[\'"]\s*\)/i', $c, $m)) {
+        return $m[1];
+    }
+    return '';
+};
+$db_name = $get('DB_NAME');
+$db_user = $get('DB_USER');
+$db_pass = $get('DB_PASSWORD');
+$db_host = $get('DB_HOST') ?: 'localhost';
+if (!$db_name || !$db_user) { fwrite(STDERR, "missing DB_NAME or DB_USER in wp-config.php\n"); exit(1); }
+
+$conn = '';
+if (strpos($db_host, ':') !== false) {
+    list($h, $p) = explode(':', $db_host, 2);
+    if ($p !== '' && $p[0] === '/') {
+        $conn = '-S ' . escapeshellarg($p);
+    } elseif (ctype_digit($p)) {
+        $conn = '-h ' . escapeshellarg($h ?: '127.0.0.1') . ' -P ' . escapeshellarg($p);
+    } else {
+        $conn = '-h ' . escapeshellarg($db_host);
+    }
+} else {
+    $conn = '-h ' . escapeshellarg($db_host);
+}
+
+$cmd = sprintf(
+    'mysqldump --single-transaction --quick --no-tablespaces %s -u %s -p%s %s | gzip -c',
+    $conn,
+    escapeshellarg($db_user),
+    escapeshellarg($db_pass),
+    escapeshellarg($db_name)
+);
+if (getenv('DRY_PRINT_CMD') === '1') {
+    echo $cmd . "\n";
+    exit(0);
+}
+passthru($cmd, $ret);
+exit($ret);
+"""
+
+REMOTE_PREFIX_PHP = r"""<?php
+$c = file_get_contents('wp-config.php');
+if ($c !== false && preg_match('/\$table_prefix\s*=\s*[\'"]([^\'"]+)[\'"]/', $c, $m)) {
+    echo $m[1];
+} else {
+    echo 'wp_';
+}
+"""
 
 
 def _ssh_prefix(cfg) -> str:
@@ -49,7 +105,7 @@ def _detect_wp_path(vps: RemoteSSH, cfg) -> str:
         candidates.extend([f"www/{cfg.domain}/public_html", "public_html"])
 
     remote_probe = " ; ".join(
-        f"for p in {cand}; do [ -f \"$p/wp-config.php\" ] && echo \"$p\" && exit 0; done"
+        f'for p in {cand}; do [ -f "$p/wp-config.php" ] && echo "$p" && exit 0; done'
         for cand in candidates
     )
     prefix = _ssh_prefix(cfg)
@@ -88,20 +144,8 @@ def main() -> int:
 
         # 2. 解析老主机 wp-config.php 里的数据库信息并只读导出 SQL 压缩流到新 VPS
         print("[2/5] 正在从老主机只读导出数据库并流式传输到新 VPS（不修改老主机）...")
-        dump_remote_cmd = (
-            f"cd {shlex.quote(wp_path)} && "
-            "php -r '"
-            "$c=file_get_contents(\"wp-config.php\");"
-            "preg_match(\"/DB_NAME\\x27\\s*,\\s*\\x27([^\\x27]+)/\",$c,$n);"
-            "preg_match(\"/DB_USER\\x27\\s*,\\s*\\x27([^\\x27]+)/\",$c,$u);"
-            "preg_match(\"/DB_PASSWORD\\x27\\s*,\\s*\\x27([^\\x27]+)/\",$c,$p);"
-            "preg_match(\"/DB_HOST\\x27\\s*,\\s*\\x27([^\\x27]+)/\",$c,$h);"
-            "$host=$h[1]??\"localhost\";"
-            "$cmd=sprintf(\"mysqldump --single-transaction --quick --no-tablespaces -h %s -u %s -p%s %s | gzip -c\","
-            "escapeshellarg($host),escapeshellarg($u[1]),escapeshellarg($p[1]),escapeshellarg($n[1]));"
-            "passthru($cmd);"
-            "'"
-        )
+        dump_b64 = base64.b64encode(REMOTE_DUMP_PHP.encode("utf-8")).decode("ascii")
+        dump_remote_cmd = f"cd {shlex.quote(wp_path)} && echo {dump_b64} | base64 -d | php"
         vps.run(
             f"{prefix} {target} {shlex.quote(dump_remote_cmd)} > {shlex.quote(site_dir)}/source_db.sql.gz",
             timeout=600,
@@ -115,11 +159,8 @@ def main() -> int:
         print(f"  OK  数据库已直传至新 VPS（压缩后 {int(sql_size) // 1024} KB）")
 
         # 3. 提取老主机数据表前缀（table_prefix）
-        prefix_cmd = (
-            f"cd {shlex.quote(wp_path)} && "
-            "php -r '$c=file_get_contents(\"wp-config.php\"); "
-            "preg_match(\"/\\$table_prefix\\s*=\\s*[\\x27\\\"]([^\\x27\\\"]+)/\",$c,$m); echo $m[1]??\"wp_\";'"
-        )
+        prefix_b64 = base64.b64encode(REMOTE_PREFIX_PHP.encode("utf-8")).decode("ascii")
+        prefix_cmd = f"cd {shlex.quote(wp_path)} && echo {prefix_b64} | base64 -d | php"
         table_prefix = vps.run(f"{prefix} {target} {shlex.quote(prefix_cmd)}").stdout.strip() or "wp_"
         print(f"  OK  检测到原站数据表前缀：{table_prefix}")
 
@@ -130,7 +171,7 @@ def main() -> int:
             if cfg.src_provider == "siteground":
                 rsh = f"ssh -i {MIGRATION_KEY} -o BatchMode=yes -o StrictHostKeyChecking=no -p {cfg.src_port}"
                 rsync_cmd = (
-                    f"rsync -az --info=progress2 --exclude='cache/*' --exclude='*.log' "
+                    f"rsync -az --exclude='cache/*' --exclude='*.log' "
                     f"-e {shlex.quote(rsh)} "
                     f"{shlex.quote(cfg.src_user)}@{shlex.quote(cfg.src_host)}:{shlex.quote(wp_path)}/wp-content/ "
                     f"{shlex.quote(site_dir)}/html/wp-content/"
