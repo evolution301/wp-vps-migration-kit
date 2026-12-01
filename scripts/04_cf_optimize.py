@@ -99,10 +99,19 @@ def main() -> int:
         except Exception as exc:
             print(f"  [跳过] {key} 设置失败（部分免费套餐可能无此项）：{exc}")
 
-    # 5. 清空整站缓存
-    print("[4/4] 正在清理 Cloudflare 边缘缓存...")
+    # 5. 清空整站缓存并自动回填预热首页（防清完缓存后首访撞上冷回源慢加载）
+    print("[4/4] 正在清理 Cloudflare 边缘缓存并自动回填预热首页...")
     cf.purge_everything(zone_id)
-    print("  OK  边缘缓存已清空")
+    import requests as _req
+    home_url = f"https://{cfg.domain}/"
+    statuses = []
+    for _ in range(2):
+        try:
+            r = _req.get(home_url, headers={"User-Agent": "Mozilla/5.0 WP-Warm"}, timeout=20)
+            statuses.append(f"{r.status_code}/{r.headers.get('cf-cache-status', '-')}")
+        except Exception:
+            statuses.append("ERR")
+    print(f"  OK  边缘缓存已清空并回填预热（{home_url} -> {' → '.join(statuses)}）")
 
     print("\n✅ Cloudflare 加速配置与 DNS 切换完成！下一步请跑最终独立复查：python -X utf8 scripts/06_verify_site.py")
     return 0

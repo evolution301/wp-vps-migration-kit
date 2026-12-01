@@ -31,8 +31,43 @@ def _rand_secret(length: int = 22) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+def build_opcache_ini() -> str:
+    """生成生产级 PHP 8.2 OPcache + JIT 加速配置（可让动态 TTFB 直接砍半）。"""
+    return """[opcache]
+opcache.enable=1
+opcache.memory_consumption=192
+opcache.interned_strings_buffer=16
+opcache.max_accelerated_files=20000
+opcache.validate_timestamps=1
+opcache.revalidate_freq=60
+opcache.fast_shutdown=1
+opcache.jit=1255
+opcache.jit_buffer_size=64M
+
+[php]
+memory_limit=256M
+upload_max_filesize=64M
+post_max_size=64M
+max_execution_time=120
+realpath_cache_size=4096K
+realpath_cache_ttl=600
+"""
+
+
+def build_mariadb_cnf() -> str:
+    """生成轻量高并发 MariaDB 缓冲池调优配置（减少磁盘同步等待）。"""
+    return """[mysqld]
+innodb_buffer_pool_size=256M
+innodb_flush_log_at_trx_commit=2
+innodb_log_file_size=64M
+max_connections=150
+tmp_table_size=32M
+max_heap_table_size=32M
+"""
+
+
 def build_compose_yaml(domain: str, db_name: str, db_user: str, db_pass: str, db_root: str) -> str:
-    """生成隔离干净的 WordPress + MariaDB + Redis Docker Compose 配置。"""
+    """生成隔离干净的 WordPress + MariaDB + Redis 高性能 Docker Compose 配置。"""
     safe = domain.replace(".", "-")
     return f"""services:
   wp-db:
@@ -46,6 +81,7 @@ def build_compose_yaml(domain: str, db_name: str, db_user: str, db_pass: str, db
       MARIADB_ROOT_PASSWORD: {db_root}
     volumes:
       - ./db_data:/var/lib/mysql
+      - ./conf/99-mariadb-speed.cnf:/etc/mysql/conf.d/99-mariadb-speed.cnf:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 10s
@@ -56,7 +92,8 @@ def build_compose_yaml(domain: str, db_name: str, db_user: str, db_pass: str, db
     image: redis:7-alpine
     container_name: {safe}-redis
     restart: unless-stopped
-    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    # 纯内存对象缓存：关闭磁盘快照（--save "" --appendonly no），防止持久化刷盘拖慢 VPS IO
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
 
   wp-web:
     image: wordpress:php8.2-apache
@@ -77,9 +114,15 @@ def build_compose_yaml(domain: str, db_name: str, db_user: str, db_pass: str, db
       WORDPRESS_CONFIG_EXTRA: |
         define('WP_REDIS_HOST', 'wp-redis');
         define('WP_REDIS_PORT', 6379);
+        define('WP_REDIS_DATABASE', 0);
+        define('WP_REDIS_TIMEOUT', 1);
+        define('WP_REDIS_READ_TIMEOUT', 1);
+        define('WP_POST_REVISIONS', 5);
+        define('AUTOSAVE_INTERVAL', 180);
         define('DISALLOW_FILE_EDIT', true);
     volumes:
       - ./html:/var/www/html
+      - ./conf/99-opcache-speed.ini:/usr/local/etc/php/conf.d/99-opcache-speed.ini:ro
 """
 
 
@@ -139,10 +182,14 @@ def main() -> int:
             db_root = _rand_secret(24)
             compose_yml = build_compose_yaml(cfg.domain, db_name, db_user, db_pass, db_root)
             b64_yml = base64.b64encode(compose_yml.encode("utf-8")).decode("ascii")
+            b64_op = base64.b64encode(build_opcache_ini().encode("utf-8")).decode("ascii")
+            b64_db = base64.b64encode(build_mariadb_cnf().encode("utf-8")).decode("ascii")
             creds_txt = f"DB_NAME={db_name}\nDB_USER={db_user}\nDB_PASS={db_pass}\nDB_ROOT={db_root}\n"
             b64_creds = base64.b64encode(creds_txt.encode("utf-8")).decode("ascii")
             vps.run(
-                f"mkdir -p {shlex.quote(site_dir)}/html {shlex.quote(site_dir)}/db_data && "
+                f"mkdir -p {shlex.quote(site_dir)}/html {shlex.quote(site_dir)}/db_data {shlex.quote(site_dir)}/conf && "
+                f"echo {b64_op} | base64 -d > {shlex.quote(site_dir)}/conf/99-opcache-speed.ini && "
+                f"echo {b64_db} | base64 -d > {shlex.quote(site_dir)}/conf/99-mariadb-speed.cnf && "
                 f"echo {b64_yml} | base64 -d > {shlex.quote(site_dir)}/docker-compose.yml && "
                 f"echo {b64_creds} | base64 -d > {shlex.quote(site_dir)}/credentials.env && "
                 f"chmod 600 {shlex.quote(site_dir)}/credentials.env",

@@ -46,7 +46,7 @@ def build_panel_nginx_conf(panel_fqdn: str, panel_port: int) -> str:
 
 
 def build_wp_nginx_conf(domain: str) -> str:
-    """生成 WordPress 主站高性能 Nginx 反向代理配置（含静态长缓存 + Gzip + 安全头）。"""
+    """生成 WordPress 主站高性能 Nginx 反向代理配置（含防恶意扫描、静态长缓存与 Gzip）。"""
     return f"""server {{
     listen 80;
     server_name {domain} www.{domain};
@@ -54,13 +54,20 @@ def build_wp_nginx_conf(domain: str) -> str:
     client_max_body_size 128M;
     gzip on;
     gzip_vary on;
+    gzip_comp_level 5;
     gzip_min_length 1024;
-    gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml font/woff2;
 
+    # 直接拦截常见漏洞扫描路径，不让垃圾请求打进 PHP 拖慢网站
+    location ~* ^/(?:xmlrpc\\.php|readme\\.html|license\\.txt|wp-config\\.php|\\.env|\\.git) {{
+        return 444;
+    }}
+
+    # 静态资源 1 年强缓存（配合版本号或 WebP 使用）
     location ~* \\.(?:webp|avif|jpg|jpeg|png|gif|ico|svg|woff2|woff|css|js)$ {{
         proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Real-IP $http_cf_connecting_ip;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         expires 365d;
@@ -70,7 +77,7 @@ def build_wp_nginx_conf(domain: str) -> str:
     location / {{
         proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Real-IP $http_cf_connecting_ip;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 120s;

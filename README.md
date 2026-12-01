@@ -72,7 +72,11 @@ wp-vps-migration-kit/
 ├── .claude/commands/安装网站.md        # 斜杠命令 /安装网站 入口
 ├── .agents/skills/install-site/       # ZCode / Antigravity Agent Skill 入口
 ├── prompts/安装网站.md                 # 全平台通用的核心交互向导
-├── docs/                              # 保姆级找账号/拿 Token/排错手册
+├── docs/                              # 保姆级找账号/拿授权/排错 + 95分极速优化实战秘籍
+│   ├── 01-cloudflare-token-guide.md   # Cloudflare 绑域名 + 浏览器弹链一键授权
+│   ├── 02-source-host-guides.md       # Cloudways / Hostinger / SiteGround 找账号指引
+│   ├── 03-troubleshooting.md          # 常见报错 1 分钟急救表
+│   └── 04-speed-optimization-playbook.md # 95-100分提速心法（Redis/OPcache/robots/WebP/防踩坑）
 ├── scripts/                           # 7 个模块化 Python 自动化执行脚本
 └── wp-opt-mu-plugin/                  # 通用脱敏版 WordPress 性能与安全优化核心
 ```
