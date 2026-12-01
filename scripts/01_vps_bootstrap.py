@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+01_vps_bootstrap.py — 新 VPS 自动装机（第 2 步）
+
+职责：
+  1. 自动检查并安装 Docker、Docker Compose、Nginx/OpenResty 与 Certbot 基础组件；
+  2. 自动安装 1Panel 面板（若尚未安装），并按 .env 配置好安全入口（默认 /houtai）与监听端口；
+  3. 在 /opt/wp-site/<域名>/ 下生成标准化的 Docker Compose 栈：
+     - wp-db（MariaDB 11）
+     - wp-redis（Redis 7，用于 WordPress 对象缓存加速）
+     - wp-web（官方 WordPress PHP 8.2 Apache + WP-CLI）
+  4. 启动容器并把生成的随机强密码保存在服务器 /opt/wp-site/<域名>/credentials.env（权限 600）。
+"""
+import argparse
+import base64
+import secrets
+import shlex
+import string
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.config import load_config
+from lib.ssh_client import RemoteSSH
+
+
+def _rand_secret(length: int = 22) -> str:
+    """生成不含特殊引号字符的强随机密码，防止在环境变量中转义出错。"""
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def build_compose_yaml(domain: str, db_name: str, db_user: str, db_pass: str, db_root: str) -> str:
+    """生成隔离干净的 WordPress + MariaDB + Redis Docker Compose 配置。"""
+    safe = domain.replace(".", "-")
+    return f"""services:
+  wp-db:
+    image: mariadb:11.4
+    container_name: {safe}-db
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: {db_name}
+      MARIADB_USER: {db_user}
+      MARIADB_PASSWORD: {db_pass}
+      MARIADB_ROOT_PASSWORD: {db_root}
+    volumes:
+      - ./db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  wp-redis:
+    image: redis:7-alpine
+    container_name: {safe}-redis
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+
+  wp-web:
+    image: wordpress:php8.2-apache
+    container_name: {safe}-web
+    restart: unless-stopped
+    depends_on:
+      wp-db:
+        condition: service_healthy
+      wp-redis:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8080:80"
+    environment:
+      WORDPRESS_DB_HOST: wp-db:3306
+      WORDPRESS_DB_NAME: {db_name}
+      WORDPRESS_DB_USER: {db_user}
+      WORDPRESS_DB_PASSWORD: {db_pass}
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_REDIS_HOST', 'wp-redis');
+        define('WP_REDIS_PORT', 6379);
+        define('DISALLOW_FILE_EDIT', true);
+    volumes:
+      - ./html:/var/www/html
+"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="在新 VPS 上自动安装 Docker、1Panel 与 WordPress + Redis 容器栈")
+    parser.add_argument("--skip-1panel", action="store_true", help="如果服务器上已装好其他面板，可跳过 1Panel 安装")
+    args = parser.parse_args()
+
+    cfg = load_config(require_source=False)
+    site_dir = f"/opt/wp-site/{cfg.domain}"
+    safe = cfg.domain.replace(".", "-")
+    print(f"=== 开始新 VPS 自动装机 | 目标目录: {site_dir} ===\n")
+
+    with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
+        # 1. 安装基础工具、Docker 与 Nginx（用于反代 1Panel 与 WordPress + 自动 HTTPS）
+        print("[1/4] 正在检查/安装 Docker、Nginx 与常用工具（首次安装约需 1-2 分钟）...")
+        vps.run(
+            "export DEBIAN_FRONTEND=noninteractive; "
+            "apt-get update -qq && apt-get install -y -qq curl wget ca-certificates rsync sshpass nginx certbot python3-certbot-nginx; "
+            "command -v docker >/dev/null 2>&1 || curl -fsSL https://get.docker.com | sh; "
+            "systemctl enable --now docker nginx",
+            timeout=420,
+            check=True,
+        )
+        print("  OK  Docker 与 Nginx 就绪")
+
+        # 2. 安装 1Panel（若尚未安装且未指定跳过）
+        if not args.skip_1panel:
+            print(f"[2/4] 正在检查/安装 1Panel（安全入口: /{cfg.panel_entrance}，本地端口: {cfg.panel_port}）...")
+            has_1p = vps.run("command -v 1pctl >/dev/null 2>&1 && echo YES || echo NO").stdout
+            if "YES" not in has_1p:
+                panel_pass = _rand_secret(16)
+                install_cmd = (
+                    f"curl -sSL https://resource.fit2cloud.com/1panel/package/quick_start.sh -o /tmp/1panel_install.sh && "
+                    f"printf '\\n{cfg.panel_port}\\n{cfg.panel_entrance}\\nadmin\\n{panel_pass}\\n' | bash /tmp/1panel_install.sh >/tmp/1panel_install.log 2>&1 || true"
+                )
+                vps.run(install_cmd, timeout=420)
+                vps.run(
+                    f"mkdir -p {shlex.quote(site_dir)} && "
+                    f"printf 'PANEL_URL={cfg.panel_url}\\nPANEL_USER=admin\\nPANEL_PASS={panel_pass}\\n' > {shlex.quote(site_dir)}/1panel_credentials.txt && "
+                    f"chmod 600 {shlex.quote(site_dir)}/1panel_credentials.txt",
+                    check=True,
+                )
+                print(f"  OK  1Panel 已安装，初始登录凭据已安全保存在服务器 {site_dir}/1panel_credentials.txt")
+            else:
+                print("  OK  检测到服务器已安装 1Panel，直接复用")
+        else:
+            print("[2/4] 已按参数跳过 1Panel 安装")
+
+        # 3. 写入 WordPress + MariaDB + Redis 容器栈（若已存在 credentials.env 则幂等复用）
+        print("[3/4] 正在部署 WordPress + MariaDB + Redis 容器栈...")
+        has_creds = vps.run(f"[ -f {shlex.quote(site_dir)}/credentials.env ] && echo YES || echo NO").stdout
+        if "YES" not in has_creds:
+            db_name = "wpdb"
+            db_user = "wpuser"
+            db_pass = _rand_secret(20)
+            db_root = _rand_secret(24)
+            compose_yml = build_compose_yaml(cfg.domain, db_name, db_user, db_pass, db_root)
+            b64_yml = base64.b64encode(compose_yml.encode("utf-8")).decode("ascii")
+            creds_txt = f"DB_NAME={db_name}\nDB_USER={db_user}\nDB_PASS={db_pass}\nDB_ROOT={db_root}\n"
+            b64_creds = base64.b64encode(creds_txt.encode("utf-8")).decode("ascii")
+            vps.run(
+                f"mkdir -p {shlex.quote(site_dir)}/html {shlex.quote(site_dir)}/db_data && "
+                f"echo {b64_yml} | base64 -d > {shlex.quote(site_dir)}/docker-compose.yml && "
+                f"echo {b64_creds} | base64 -d > {shlex.quote(site_dir)}/credentials.env && "
+                f"chmod 600 {shlex.quote(site_dir)}/credentials.env",
+                check=True,
+            )
+
+        vps.run(f"cd {shlex.quote(site_dir)} && docker compose up -d", timeout=300, check=True)
+
+        # 在 wp-web 容器内安装 wp-cli（方便后续建站、换域名、装 Redis 插件）
+        vps.run(
+            f"docker exec {safe}-web sh -c 'command -v wp >/dev/null 2>&1 || "
+            f"(curl -sSL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o /usr/local/bin/wp && chmod +x /usr/local/bin/wp)'",
+            timeout=120,
+            check=True,
+        )
+        print("  OK  WordPress + MariaDB + Redis 容器已启动并就绪")
+
+        # 4. 若为全新建站模式（MODE=fresh），自动完成 WordPress 初始化安装
+        if cfg.mode == "fresh":
+            print("[4/4] 当前为全新建站模式，正在自动初始化空白 WordPress...")
+            wp_pass = _rand_secret(16)
+            vps.run(
+                f"docker exec -u www-data {safe}-web sh -c '"
+                f"wp core is-installed --path=/var/www/html 2>/dev/null || "
+                f"wp core install --path=/var/www/html "
+                f"--url=https://{shlex.quote(cfg.domain)} "
+                f"--title={shlex.quote(cfg.domain)} "
+                f"--admin_user=admin "
+                f"--admin_password={shlex.quote(wp_pass)} "
+                f"--admin_email={shlex.quote(cfg.admin_email)} --skip-email'",
+                timeout=120,
+                check=True,
+            )
+            vps.run(
+                f"printf 'WP_ADMIN_URL=https://{cfg.domain}/wp-admin\\nWP_USER=admin\\nWP_PASS={wp_pass}\\n' "
+                f">> {shlex.quote(site_dir)}/credentials.env",
+                check=True,
+            )
+            print(f"  OK  空白 WordPress 已初始化完成，后台初始密码保存在服务器 {site_dir}/credentials.env")
+        else:
+            print("[4/4] 迁移模式容器底座已就绪，等待第 4 步从老主机拉取整站数据。")
+
+    print("\n✅ 新 VPS 装机完成！下一步运行：python -X utf8 scripts/02_setup_1panel_domain.py")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

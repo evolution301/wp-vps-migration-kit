@@ -1,0 +1,85 @@
+# WP VPS 一键迁站与极速建站 AI 工具包（VPS + 1Panel + Docker WP + Cloudflare）
+
+这是一套**专门给不懂代码的站长/学员打造的 AI 自动化建站与迁站工具包**。  
+无论你用的是 **ZCode、Codex、WorkBuddy、Claude Code、Cursor 还是 Antigravity**，只要打开本项目并输入：
+
+```text
+/安装网站
+```
+
+AI 就会像一位 20 年经验的运维老师，一步一步问你需要的账号信息，然后自动帮你完成：
+1. **环境检查**：确认域名已经绑进 Cloudflare、新旧服务器网络畅通；
+2. **新 VPS 自动装机**：安装 1Panel + Docker + OpenResty + MariaDB + Redis + WordPress；
+3. **1Panel 专属安全域名**：默认配好 `https://houtai.你的域名.com/houtai`（前缀与路径均可自定义）并自动上 HTTPS 证书；
+4. **服务器对服务器（S2S）高速直传**：直接把 **Hostinger / Cloudways / SiteGround** 上的旧网站文件和数据库拉到新 VPS（不经过你本地电脑，速度极快，且**只读不删老主机**，零风险）；也支持**从零新建空白 WordPress**；
+5. **Cloudflare 免费极速配置**：自动开启 SSL Full (Strict)、HTTPS 强制跳转、Brotli 压缩与免费缓存规则；
+6. **代码级性能与安全优化**：通过独立 `mu-plugin` 自动挂载 Redis 对象缓存、LCP 首图加速、安全白名单 JS defer、表单插件按页按需加载，**不改动你的原有主题代码**；
+7. **上线前预览 & 上线后自动体检**：先在不切流量的情况下验证新服务器完全正常，再切换 DNS，切完自动跑一轮全检报告。
+
+---
+
+## 一、开始前只需要准备 2 分钟（复制粘贴即可）
+
+### 1. 确保电脑装了 Python 3.10+
+打开终端（Windows 用 PowerShell，Mac 用终端），输入：
+```powershell
+python --version
+```
+如果提示找不到命令，请先去 [python.org](https://www.python.org/downloads/) 下载安装（安装时务必勾选 **Add Python to PATH**）。
+
+### 2. 下载本项目并安装 3 个轻量依赖
+```powershell
+git clone https://github.com/evolution301/wp-vps-migration-kit.git
+cd wp-vps-migration-kit
+pip install -r requirements.txt
+```
+
+### 3. 提前把你的域名接入 Cloudflare
+- 还没接入的话，请先看 3 分钟步骤：[docs/01-cloudflare-token-guide.md](docs/01-cloudflare-token-guide.md)。
+- 确认 Cloudflare 后台里你的域名状态显示为 **Active（已激活）**；授权登录时**不用手动复制 Token**，运行 `/安装网站` 会直接弹出 Cloudflare 链接，浏览器点一下 **Allow** 就搞定！
+
+---
+
+## 二、如何使用（兼容所有主流 AI 软件）
+
+用你手头的任意 AI 编程软件（**ZCode / Codex / WorkBuddy / Claude Code / Cursor / Antigravity**）打开 `wp-vps-migration-kit` 文件夹：
+
+- **支持斜杠命令的软件**：直接输入 `/安装网站` 回车；
+- **不支持斜杠命令的软件**：直接发送一句话：“**请严格按照 prompts/安装网站.md 的流程，引导我安装和迁移网站**”。
+
+AI 会立刻开始向你提问，你只需要照着提示把信息发给它即可，全程无需手写任何服务器命令！
+
+---
+
+## 三、技术栈与为什么这样选（大白话解释）
+
+| 组件 | 选型 | 为什么这么选？ |
+|---|---|---|
+| **面板管理** | **1Panel**（反代到 `houtai.域名.com/houtai`） | 像给服务器装了“图形化手机桌面”，以后备份、看监控、续证书点鼠标就行。 |
+| **网站运行环境** | **Docker（WordPress + MariaDB + Redis）** | 像“集装箱”把网站和数据库隔离开，干净稳定、不把服务器弄乱，重装和迁移只要几分钟。 |
+| **全球加速与防护** | **Cloudflare（官方 `cf` CLI 浏览器弹链一键授权）** | 弹一个链接在浏览器点一下 Allow 就拿到权限，不用折腾各家软件不统一的 MCP，也不用手动勾权限复制 Token（同时兼容 API Token 备选）。 |
+| **服务器对服务器直传** | **SSH + rsync / tar 管道** | 老主机直接把文件传给新 VPS，就像快递从仓库直发新仓库，不用绕回你家里再寄出。 |
+| **代码级提速** | **独立 `mu-plugin`（`site-speed-core.php`）** | 像“外挂涡轮增压器”，随时可开关、不破坏你买的任何商业主题或插件。 |
+
+---
+
+## 四、目录结构一览
+
+```text
+wp-vps-migration-kit/
+├── README.md                          # 你正在看的使用说明书
+├── AGENTS.md / CLAUDE.md              # 给 Codex / WorkBuddy / Claude Code 的执行总控
+├── .claude/commands/安装网站.md        # 斜杠命令 /安装网站 入口
+├── .agents/skills/install-site/       # ZCode / Antigravity Agent Skill 入口
+├── prompts/安装网站.md                 # 全平台通用的核心交互向导
+├── docs/                              # 保姆级找账号/拿 Token/排错手册
+├── scripts/                           # 7 个模块化 Python 自动化执行脚本
+└── wp-opt-mu-plugin/                  # 通用脱敏版 WordPress 性能与安全优化核心
+```
+
+---
+
+## 五、安全承诺
+
+- 你的所有密码、IP、Cloudflare Token **只保存在你本地电脑的 `.env` 文件中**（已被 `.gitignore` 严格排除）。
+- 迁移模式对 **Hostinger / Cloudways / SiteGround 老主机全程只读**，绝不删除老主机任何文件，切流前可预览验证，不满意随时 10 秒切回老主机。

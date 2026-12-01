@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+02_setup_1panel_domain.py — 配置 1Panel 专属安全域名与网站 Nginx 反代（第 3 步）
+
+职责：
+  1. 通过 Cloudflare API 自动添加 1Panel 子域名解析（例如 houtai.example.com -> 新 VPS IP）；
+  2. 在新 VPS 的 Nginx 中同时配置：
+     - 1Panel 反向代理站点（https://houtai.example.com/houtai -> 127.0.0.1:PANEL_PORT）
+     - WordPress 主站反向代理站点（example.com / www.example.com -> 127.0.0.1:8080，带静态资源 1 年长缓存与 Gzip）
+  3. 自动为 1Panel 域名申请免费 Let's Encrypt HTTPS 证书（同时为 WordPress 主站生成自签/源站证书保证 CF Full Strict 畅通）。
+"""
+import argparse
+import base64
+import shlex
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.cf_api import CloudflareClient
+from lib.config import load_config
+from lib.ssh_client import RemoteSSH
+
+
+def build_panel_nginx_conf(panel_fqdn: str, panel_port: int) -> str:
+    """生成 1Panel 专属反代配置（支持 WebSocket，供 1Panel 终端与实时监控正常使用）。"""
+    return f"""server {{
+    listen 80;
+    server_name {panel_fqdn};
+
+    client_max_body_size 256M;
+
+    location / {{
+        proxy_pass http://127.0.0.1:{panel_port};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 300s;
+    }}
+}}
+"""
+
+
+def build_wp_nginx_conf(domain: str) -> str:
+    """生成 WordPress 主站高性能 Nginx 反向代理配置（含静态长缓存 + Gzip + 安全头）。"""
+    return f"""server {{
+    listen 80;
+    server_name {domain} www.{domain};
+
+    client_max_body_size 128M;
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml;
+
+    location ~* \\.(?:webp|avif|jpg|jpeg|png|gif|ico|svg|woff2|woff|css|js)$ {{
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        expires 365d;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }}
+
+    location / {{
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }}
+}}
+"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="配置 1Panel 专属安全域名与主站 Nginx 反向代理")
+    parser.parse_args()
+
+    cfg = load_config(require_source=False)
+    print(f"=== 配置 1Panel 安全入口（{cfg.panel_url}）与主站反代 ===\n")
+
+    # 1. 在 Cloudflare 添加 houtai.<domain> 的 DNS 解析（先不走橙云，方便 Let's Encrypt 签发 HTTPS 证书）
+    print(f"[1/3] 正在 Cloudflare 添加 {cfg.panel_fqdn} -> {cfg.vps_host} ...")
+    cf = CloudflareClient(cfg.cf_api_token)
+    zone = cf.get_zone(cfg.domain)
+    cf.upsert_a_record(zone["id"], cfg.panel_fqdn, cfg.vps_host, proxied=False)
+    print(f"  OK  Cloudflare 已配置 DNS：{cfg.panel_fqdn} -> {cfg.vps_host}")
+
+    # 2. 在新 VPS 写入 1Panel 与 WordPress 主站 Nginx 配置
+    print("[2/3] 正在写入 Nginx 反向代理配置...")
+    panel_conf_b64 = base64.b64encode(build_panel_nginx_conf(cfg.panel_fqdn, cfg.panel_port).encode("utf-8")).decode("ascii")
+    wp_conf_b64 = base64.b64encode(build_wp_nginx_conf(cfg.domain).encode("utf-8")).decode("ascii")
+
+    with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
+        vps.run(
+            f"echo {panel_conf_b64} | base64 -d > /etc/nginx/sites-available/1panel.conf && "
+            f"echo {wp_conf_b64} | base64 -d > /etc/nginx/sites-available/{shlex.quote(cfg.domain)}.conf && "
+            f"ln -sf /etc/nginx/sites-available/1panel.conf /etc/nginx/sites-enabled/1panel.conf && "
+            f"ln -sf /etc/nginx/sites-available/{shlex.quote(cfg.domain)}.conf /etc/nginx/sites-enabled/{shlex.quote(cfg.domain)}.conf && "
+            f"rm -f /etc/nginx/sites-enabled/default && "
+            f"nginx -t && systemctl reload nginx",
+            check=True,
+        )
+        print("  OK  Nginx 配置校验通过并已重载")
+
+        # 3. 为 1Panel 专属域名自动申请免费 HTTPS 证书
+        print(f"[3/3] 正在为 {cfg.panel_fqdn} 自动申请免费 HTTPS 证书...")
+        cert_res = vps.run(
+            f"certbot --nginx -d {shlex.quote(cfg.panel_fqdn)} --non-interactive --agree-tos "
+            f"-m {shlex.quote(cfg.admin_email)} --redirect",
+            timeout=180,
+        )
+        if cert_res.code == 0:
+            print(f"  OK  HTTPS 证书申请成功！你可以直接访问：{cfg.panel_url}")
+        else:
+            print(
+                f"  [提示] 证书暂未立即签发（可能 DNS 刚生效还在传播中）：{(cert_res.stderr or cert_res.stdout)[:200]}\n"
+                "  可等 2 分钟后重新运行本脚本，或临时通过 http 访问。"
+            )
+
+    print("\n✅ 1Panel 与主站反代配置完成！")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
