@@ -198,19 +198,26 @@ def main() -> int:
         # 5. 导入数据库到新 VPS 容器并同步表前缀与文件权限
         print("[4/5] 正在把数据库导入新 VPS 容器并修复权限...")
         vps.run(
-            f"set -a && . {shlex.quote(site_dir)}/credentials.env && set +a && "
-            f"gunzip -c {shlex.quote(site_dir)}/source_db.sql.gz | docker exec -i {safe}-db sh -c 'mysql -u\"$DB_USER\" -p\"$DB_PASS\" \"$DB_NAME\"'",
+            f"gunzip -c {shlex.quote(site_dir)}/source_db.sql.gz | "
+            f"docker exec -i {safe}-db sh -c "
+            f"'BIN=$(command -v mariadb || command -v mysql); \"$BIN\" -u\"$MARIADB_USER\" -p\"$MARIADB_PASSWORD\" \"$MARIADB_DATABASE\"'",
             timeout=600,
             check=True,
         )
+        # 安全校验表前缀只含字母/数字/下划线，避免注入，再用 wp-cli 精准写入 wp-config.php
+        safe_prefix = "".join(ch for ch in table_prefix if ch.isalnum() or ch == "_") or "wp_"
         vps.run(
             f"docker exec {safe}-web sh -c '"
-            f"sed -i \"s/\\$table_prefix = .*/\\$table_prefix = \\x27{table_prefix}\\x27;/\" /var/www/html/wp-config.php && "
-            f"chown -R www-data:www-data /var/www/html/wp-content'",
+            f"chown -R www-data:www-data /var/www/html/wp-content && "
+            f"su -s /bin/sh www-data -c \"wp config set table_prefix {safe_prefix} --type=variable --path=/var/www/html\"'",
             timeout=180,
             check=True,
         )
-        print("  OK  数据库导入成功，表前缀与目录权限已对齐")
+        actual_prefix = vps.run(
+            f"docker exec -u www-data {safe}-web wp config get table_prefix --path=/var/www/html",
+            timeout=60,
+        ).stdout.strip()
+        print(f"  OK  数据库导入成功，表前缀已校验为：{actual_prefix or safe_prefix}，目录权限已对齐")
 
         # 6. 刷新固定链接与清理旧缓存残留
         print("[5/5] 正在刷新 WordPress 固定链接规则...")

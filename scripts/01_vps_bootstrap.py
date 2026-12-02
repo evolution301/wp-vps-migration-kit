@@ -134,12 +134,15 @@ def build_compose_yaml(
 
 
 def _pick_free_port(vps: RemoteSSH, preferred: int = 0) -> int:
-    """在 VPS 上自动挑选一个未被占用的本地端口（8080 起递增），避免一机多站时端口冲突。"""
+    """在 VPS 上自动挑选一个未被占用的本地端口（8080 起递增），避免一机多站时端口冲突（连停机容器也一起排除）。"""
     if preferred and preferred >= 1024:
         return preferred
     probe = (
-        "used=$( (ss -tlnH 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' ; "
-        "grep -h '^SITE_PORT=' /opt/wp-site/*/credentials.env 2>/dev/null | cut -d= -f2) | sort -nu ); "
+        "used=$( ("
+        "ss -tlnH 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' ; "
+        "grep -h '^SITE_PORT=' /opt/wp-site/*/credentials.env 2>/dev/null | cut -d= -f2 ; "
+        "grep -hoE '127\\.0\\.0\\.1:[0-9]+:80' /opt/wp-site/*/docker-compose.yml 2>/dev/null | cut -d: -f2"
+        ") | sort -nu ); "
         "for p in $(seq 8080 8199); do "
         "  echo \"$used\" | grep -qx \"$p\" || { echo \"$p\"; exit 0; }; "
         "done; echo 8080"
@@ -162,17 +165,23 @@ def main() -> int:
     print(f"=== 开始新 VPS 自动装机 | 目标目录: {site_dir} ===\n")
 
     with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
-        # 1. 安装基础工具、Docker 与 Nginx（用于反代 1Panel 与 WordPress + 自动 HTTPS）
+        # 1. 安装基础工具、Docker 与 Nginx（已有 VPS 若 80 端口已由 1Panel OpenResty/Caddy 占用，则不强启系统 nginx 避免冲突）
         print("[1/4] 正在检查/安装 Docker、Nginx 与常用工具（首次安装约需 1-2 分钟）...")
         vps.run(
             "export DEBIAN_FRONTEND=noninteractive; "
-            "apt-get update -qq && apt-get install -y -qq curl wget ca-certificates rsync sshpass nginx certbot python3-certbot-nginx; "
+            "apt-get update -qq && apt-get install -y -qq curl wget ca-certificates rsync sshpass; "
             "command -v docker >/dev/null 2>&1 || curl -fsSL https://get.docker.com | sh; "
-            "systemctl enable --now docker nginx",
+            "systemctl enable --now docker; "
+            "p80=$(ss -tlnpH 'sport = :80' 2>/dev/null || true); "
+            "if echo \"$p80\" | grep -qiE 'docker-proxy|openresty|caddy|apache2|litespeed'; then "
+            "  echo 'PORT80_MANAGED_BY_OTHER'; "
+            "else "
+            "  apt-get install -y -qq nginx certbot python3-certbot-nginx && systemctl enable --now nginx && echo 'PORT80_SYSTEM_NGINX'; "
+            "fi",
             timeout=420,
             check=True,
         )
-        print("  OK  Docker 与 Nginx 就绪")
+        print("  OK  Docker 与 Web 基础环境就绪")
 
         # 2. 安装 1Panel（仅全新 VPS 且未指定跳过时安装；已有 VPS 加站直接复用现有面板）
         if args.skip_1panel or cfg.vps_role == "existing":

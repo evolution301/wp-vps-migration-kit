@@ -1,6 +1,6 @@
 ---
 name: install-site
-description: 一键引导不懂代码的学员完成 WordPress 网站从 Hostinger / Cloudways / SiteGround 到新 VPS 的服务器对服务器迁移，或全新安装带 1Panel + Docker + Redis + Cloudflare + 代码级优化的极速 WordPress 站点。当用户输入 /安装网站 或要求安装/迁移网站时触发。
+description: 一键引导不懂代码的学员完成 WordPress 网站从 Hostinger / Cloudways / SiteGround 到新 VPS 的服务器对服务器迁移、在空白 VPS 全新建站，或往已有 VPS 再加第 2/3 个独立站点（自动分配空闲端口，绝不动老站与 1Panel）。当用户输入 /安装网站 或要求安装/迁移/加站时触发。
 ---
 
 # Install Site Skill（`/安装网站`）

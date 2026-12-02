@@ -121,6 +121,18 @@ def main() -> int:
 
     with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
         site_port = _read_site_port(vps, cfg.domain, fallback=cfg.site_port or 8080)
+        p80 = vps.run("ss -tlnpH 'sport = :80' 2>/dev/null || true", timeout=20).stdout
+        if any(k in p80.lower() for k in ("docker-proxy", "openresty", "caddy", "litespeed")) and "nginx" not in p80.lower():
+            print(
+                f"  [检测到 80 端口当前由 1Panel OpenResty 或其他网关接管]\n"
+                f"  为避免与老网站抢占 80 端口，已跳过写入系统 /etc/nginx 配置！\n"
+                f"  请在 1Panel → 网站 → 创建网站 → 反向代理 中添加：\n"
+                f"    - 主域名：{cfg.domain}, www.{cfg.domain}\n"
+                f"    - 代理地址：http://127.0.0.1:{site_port}\n"
+                f"  配好后直接继续下一步即可！"
+            )
+            return 0
+
         print(f"[2/3] 正在写入 {cfg.domain} Nginx 反代配置（转发至 127.0.0.1:{site_port}）...")
         wp_conf_b64 = base64.b64encode(build_wp_nginx_conf(cfg.domain, site_port=site_port).encode("utf-8")).decode("ascii")
 

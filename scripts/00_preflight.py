@@ -46,17 +46,30 @@ def main() -> int:
         )
         return 1
 
-    # 2. 检查新 VPS 连通性与资源
-    print("\n[2/3] 正在检查新 VPS 连通性与硬件资源...")
+    # 2. 检查新 VPS 连通性与资源（若为已有 VPS 加站，同步列出已有站点、80 端口占用者与内存预警）
+    print(f"\n[2/3] 正在检查 VPS 连通性与硬件资源（角色: {cfg.vps_role}）...")
     with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
         info = vps.run(
             "echo OS=$(grep -m1 PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '\"'); "
-            "echo MEM_MB=$(free -m | awk '/Mem:/ {print $2}'); "
-            "echo DISK_AVAIL=$(df -h / | awk 'NR==2 {print $4}')"
+            "echo MEM_TOTAL_MB=$(free -m | awk '/Mem:/ {print $2}'); "
+            "echo MEM_AVAIL_MB=$(free -m | awk '/Mem:/ {print $7}'); "
+            "echo DISK_AVAIL=$(df -h / | awk 'NR==2 {print $4}'); "
+            "echo EXISTING_SITES=$(ls -1 /opt/wp-site 2>/dev/null | paste -sd, - || true); "
+            "echo PORT80_PROC=$(ss -tlnpH 'sport = :80' 2>/dev/null | head -n1 | grep -oE 'users:\\(\\(\"[^\"]+\"' | cut -d'\"' -f2 || echo none)"
         )
-        print("  OK  新 VPS SSH 连通成功：")
+        print("  OK  VPS SSH 连通成功：")
+        avail_mb = None
         for line in info.stdout.splitlines():
             print(f"      {line}")
+            if line.startswith("MEM_AVAIL_MB="):
+                raw_m = line.split("=", 1)[1].strip()
+                if raw_m.isdigit():
+                    avail_mb = int(raw_m)
+        if cfg.vps_role == "existing" and avail_mb is not None and avail_mb < 600:
+            print(
+                f"  [内存提醒] 当前 VPS 剩余可用内存仅 {avail_mb} MB（每套 WP+MariaDB+Redis 约需 350–500 MB）。\n"
+                "  建议确认已开启 Swap 虚拟内存或适当升级配置，避免多站同时访问时内存吃紧。"
+            )
 
         if cfg.mode == "fresh":
             print("\n[3/3] 当前为全新建站模式（MODE=fresh），跳过老主机检查。")
