@@ -11,7 +11,7 @@ AI 就会像一位 20 年经验的运维老师，一步一步问你需要的账�
 1. **环境检查**：确认域名已经绑进 Cloudflare、新旧服务器网络畅通；
 2. **新 VPS 自动装机**：安装 1Panel + Docker + OpenResty + MariaDB + Redis + WordPress；
 3. **1Panel 专属安全域名**：默认配好 `https://houtai.你的域名.com/houtai`（前缀与路径均可自定义）并自动上 HTTPS 证书；
-4. **服务器对服务器（S2S）高速直传**：直接把 **Hostinger / Cloudways / SiteGround** 上的旧网站文件和数据库拉到新 VPS（不经过你本地电脑，速度极快，且**只读不删老主机**，零风险）；也支持**从零新建空白 WordPress**；
+4. **服务器对服务器（S2S）高速直传 & 一机多站加站**：直接把 **Hostinger / Cloudways / SiteGround** 上的旧网站文件和数据库拉到新 VPS（不经过你本地电脑，速度极快，且**只读不删老主机**，零风险）；支持**全新安装空白 WordPress**；更支持**往已有 VPS 再加第 2、第 3 个网站**（自动分配 `8081/8082…` 独立端口、独立容器与独立 Nginx，绝不动原有 1Panel 和老网站）；
 5. **Cloudflare 免费极速配置**：自动开启 SSL Full (Strict)、HTTPS 强制跳转、Brotli 压缩与免费缓存规则；
 6. **代码级性能与安全优化**：通过独立 `mu-plugin` 自动挂载 Redis 对象缓存、LCP 首图加速、安全白名单 JS defer、表单插件按页按需加载，**不改动你的原有主题代码**；
 7. **上线前预览 & 上线后自动体检**：先在不切流量的情况下验证新服务器完全正常，再切换 DNS，切完自动跑一轮全检报告。

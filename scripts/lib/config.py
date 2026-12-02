@@ -26,9 +26,11 @@ PROVIDER_DEFAULT_PORTS = {
 @dataclass
 class SiteConfig:
     """整站部署与迁移的核心配置对象。"""
+    vps_role: str             # new | existing（全新 VPS 装首站 / 已有 VPS 加新站）
     mode: str                 # migrate | fresh
     domain: str               # 主域名，例如 example.com
     admin_email: str          # 管理员邮箱
+    site_port: int            # 站点本地反代端口（0 表示自动从 8080 起分配空闲端口）
     cf_api_token: str         # Cloudflare API Token
     vps_host: str             # 新 VPS IP
     vps_port: int             # 新 VPS SSH 端口
@@ -79,12 +81,18 @@ def load_config(require_source: bool = False) -> SiteConfig:
 
     load_dotenv(ENV_PATH, override=True)
 
+    vps_role = (os.getenv("VPS_ROLE") or "new").strip().lower()
+    if vps_role not in ("new", "existing"):
+        raise SystemExit(f"[配置错误] VPS_ROLE 只能是 new 或 existing，当前是：{vps_role}")
+
     mode = (os.getenv("MODE") or "migrate").strip().lower()
     if mode not in ("migrate", "fresh"):
         raise SystemExit(f"[配置错误] MODE 只能是 migrate 或 fresh，当前是：{mode}")
 
     domain = _clean_domain(os.getenv("DOMAIN", ""))
     admin_email = (os.getenv("ADMIN_EMAIL") or f"admin@{domain}").strip()
+    site_port_raw = (os.getenv("SITE_PORT") or "").strip()
+    site_port = int(site_port_raw) if site_port_raw.isdigit() else 0
     cf_api_token = (os.getenv("CF_API_TOKEN") or "").strip()
 
     vps_host = (os.getenv("VPS_HOST") or "").strip()
@@ -129,9 +137,11 @@ def load_config(require_source: bool = False) -> SiteConfig:
         raise SystemExit(f"[配置未填完] 请在 .env 中补齐以下信息后再重试：\n{msg}")
 
     return SiteConfig(
+        vps_role=vps_role,
         mode=mode,
         domain=domain,
         admin_email=admin_email,
+        site_port=site_port,
         cf_api_token=cf_api_token,
         vps_host=vps_host,
         vps_port=vps_port,

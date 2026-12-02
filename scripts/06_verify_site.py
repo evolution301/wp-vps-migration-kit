@@ -84,8 +84,9 @@ def main() -> int:
         targets = [
             ("网站首页", f"https://{cfg.domain}/"),
             ("WP 登录页", f"https://{cfg.domain}/wp-login.php"),
-            ("1Panel 后台", cfg.panel_url),
         ]
+        if cfg.vps_role != "existing":
+            targets.append(("1Panel 后台", cfg.panel_url))
         for label, url in targets:
             try:
                 resp = requests.get(

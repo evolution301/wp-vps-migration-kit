@@ -45,8 +45,8 @@ def build_panel_nginx_conf(panel_fqdn: str, panel_port: int) -> str:
 """
 
 
-def build_wp_nginx_conf(domain: str) -> str:
-    """生成 WordPress 主站高性能 Nginx 反向代理配置（含防恶意扫描、静态长缓存与 Gzip）。"""
+def build_wp_nginx_conf(domain: str, site_port: int = 8080) -> str:
+    """生成 WordPress 主站高性能 Nginx 反向代理配置（含防恶意扫描、静态长缓存与 Gzip，支持一机多站独立端口）。"""
     return f"""server {{
     listen 80;
     server_name {domain} www.{domain};
@@ -65,7 +65,7 @@ def build_wp_nginx_conf(domain: str) -> str:
 
     # 静态资源 1 年强缓存（配合版本号或 WebP 使用）
     location ~* \\.(?:webp|avif|jpg|jpeg|png|gif|ico|svg|woff2|woff|css|js)$ {{
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://127.0.0.1:{site_port};
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $http_cf_connecting_ip;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -75,7 +75,7 @@ def build_wp_nginx_conf(domain: str) -> str:
     }}
 
     location / {{
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://127.0.0.1:{site_port};
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $http_cf_connecting_ip;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -86,26 +86,56 @@ def build_wp_nginx_conf(domain: str) -> str:
 """
 
 
+def _read_site_port(vps: RemoteSSH, domain: str, fallback: int = 8080) -> int:
+    """从服务器 /opt/wp-site/<域名>/credentials.env 读取该站自动分配的本地端口。"""
+    site_dir = f"/opt/wp-site/{domain}"
+    res = vps.run(f"grep '^SITE_PORT=' {shlex.quote(site_dir)}/credentials.env 2>/dev/null | cut -d= -f2", timeout=20)
+    raw = res.stdout.strip()
+    if raw.isdigit():
+        return int(raw)
+    return fallback if fallback >= 1024 else 8080
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="配置 1Panel 专属安全域名与主站 Nginx 反向代理")
-    parser.parse_args()
+    parser.add_argument(
+        "--skip-1panel-domain",
+        action="store_true",
+        help="已有 VPS 加站时跳过 1Panel 域名与 Nginx 覆盖，只为新网站新增独立反代配置",
+    )
+    args = parser.parse_args()
 
     cfg = load_config(require_source=False)
-    print(f"=== 配置 1Panel 安全入口（{cfg.panel_url}）与主站反代 ===\n")
+    skip_panel = args.skip_1panel_domain or cfg.vps_role == "existing"
 
-    # 1. 在 Cloudflare 添加 houtai.<domain> 的 DNS 解析（先不走橙云，方便 Let's Encrypt 签发 HTTPS 证书）
-    print(f"[1/3] 正在 Cloudflare 添加 {cfg.panel_fqdn} -> {cfg.vps_host} ...")
-    cf = CloudflareClient(cfg.cf_api_token)
-    zone = cf.get_zone(cfg.domain)
-    cf.upsert_a_record(zone["id"], cfg.panel_fqdn, cfg.vps_host, proxied=False)
-    print(f"  OK  Cloudflare 已配置 DNS：{cfg.panel_fqdn} -> {cfg.vps_host}")
-
-    # 2. 在新 VPS 写入 1Panel 与 WordPress 主站 Nginx 配置
-    print("[2/3] 正在写入 Nginx 反向代理配置...")
-    panel_conf_b64 = base64.b64encode(build_panel_nginx_conf(cfg.panel_fqdn, cfg.panel_port).encode("utf-8")).decode("ascii")
-    wp_conf_b64 = base64.b64encode(build_wp_nginx_conf(cfg.domain).encode("utf-8")).decode("ascii")
+    if skip_panel:
+        print(f"=== 已有 VPS 加站模式：只为 {cfg.domain} 新增独立 Nginx 反代（保留原有 1Panel 与老网站）===\n")
+    else:
+        print(f"=== 配置 1Panel 安全入口（{cfg.panel_url}）与主站反代 ===\n")
+        # 1. 在 Cloudflare 添加 houtai.<domain> 的 DNS 解析（先不走橙云，方便 Let's Encrypt 签发 HTTPS 证书）
+        print(f"[1/3] 正在 Cloudflare 添加 {cfg.panel_fqdn} -> {cfg.vps_host} ...")
+        cf = CloudflareClient(cfg.cf_api_token)
+        zone = cf.get_zone(cfg.domain)
+        cf.upsert_a_record(zone["id"], cfg.panel_fqdn, cfg.vps_host, proxied=False)
+        print(f"  OK  Cloudflare 已配置 DNS：{cfg.panel_fqdn} -> {cfg.vps_host}")
 
     with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
+        site_port = _read_site_port(vps, cfg.domain, fallback=cfg.site_port or 8080)
+        print(f"[2/3] 正在写入 {cfg.domain} Nginx 反代配置（转发至 127.0.0.1:{site_port}）...")
+        wp_conf_b64 = base64.b64encode(build_wp_nginx_conf(cfg.domain, site_port=site_port).encode("utf-8")).decode("ascii")
+
+        if skip_panel:
+            vps.run(
+                f"echo {wp_conf_b64} | base64 -d > /etc/nginx/sites-available/{shlex.quote(cfg.domain)}.conf && "
+                f"ln -sf /etc/nginx/sites-available/{shlex.quote(cfg.domain)}.conf /etc/nginx/sites-enabled/{shlex.quote(cfg.domain)}.conf && "
+                f"nginx -t && systemctl reload nginx",
+                check=True,
+            )
+            print(f"  OK  新站 {cfg.domain} Nginx 反代已生效，原有 1Panel 与老网站配置未做任何改动！")
+            print("\n✅ 新站 Nginx 反代配置完成！")
+            return 0
+
+        panel_conf_b64 = base64.b64encode(build_panel_nginx_conf(cfg.panel_fqdn, cfg.panel_port).encode("utf-8")).decode("ascii")
         vps.run(
             f"echo {panel_conf_b64} | base64 -d > /etc/nginx/sites-available/1panel.conf && "
             f"echo {wp_conf_b64} | base64 -d > /etc/nginx/sites-available/{shlex.quote(cfg.domain)}.conf && "

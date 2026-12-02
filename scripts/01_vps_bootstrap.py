@@ -66,8 +66,15 @@ max_heap_table_size=32M
 """
 
 
-def build_compose_yaml(domain: str, db_name: str, db_user: str, db_pass: str, db_root: str) -> str:
-    """生成隔离干净的 WordPress + MariaDB + Redis 高性能 Docker Compose 配置。"""
+def build_compose_yaml(
+    domain: str,
+    db_name: str,
+    db_user: str,
+    db_pass: str,
+    db_root: str,
+    site_port: int = 8080,
+) -> str:
+    """生成隔离干净的 WordPress + MariaDB + Redis 高性能 Docker Compose 配置（每个站点独立端口，支持一机多站）。"""
     safe = domain.replace(".", "-")
     return f"""services:
   wp-db:
@@ -105,7 +112,7 @@ def build_compose_yaml(domain: str, db_name: str, db_user: str, db_pass: str, db
       wp-redis:
         condition: service_started
     ports:
-      - "127.0.0.1:8080:80"
+      - "127.0.0.1:{site_port}:80"
     environment:
       WORDPRESS_DB_HOST: wp-db:3306
       WORDPRESS_DB_NAME: {db_name}
@@ -124,6 +131,24 @@ def build_compose_yaml(domain: str, db_name: str, db_user: str, db_pass: str, db
       - ./html:/var/www/html
       - ./conf/99-opcache-speed.ini:/usr/local/etc/php/conf.d/99-opcache-speed.ini:ro
 """
+
+
+def _pick_free_port(vps: RemoteSSH, preferred: int = 0) -> int:
+    """在 VPS 上自动挑选一个未被占用的本地端口（8080 起递增），避免一机多站时端口冲突。"""
+    if preferred and preferred >= 1024:
+        return preferred
+    probe = (
+        "used=$( (ss -tlnH 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' ; "
+        "grep -h '^SITE_PORT=' /opt/wp-site/*/credentials.env 2>/dev/null | cut -d= -f2) | sort -nu ); "
+        "for p in $(seq 8080 8199); do "
+        "  echo \"$used\" | grep -qx \"$p\" || { echo \"$p\"; exit 0; }; "
+        "done; echo 8080"
+    )
+    out = vps.run(probe, timeout=30).stdout.strip().splitlines()
+    for line in out:
+        if line.strip().isdigit():
+            return int(line.strip())
+    return 8080
 
 
 def main() -> int:
@@ -149,8 +174,10 @@ def main() -> int:
         )
         print("  OK  Docker 与 Nginx 就绪")
 
-        # 2. 安装 1Panel（若尚未安装且未指定跳过）
-        if not args.skip_1panel:
+        # 2. 安装 1Panel（仅全新 VPS 且未指定跳过时安装；已有 VPS 加站直接复用现有面板）
+        if args.skip_1panel or cfg.vps_role == "existing":
+            print("[2/4] 当前为已有 VPS 加站模式（或已指定跳过），直接复用服务器现有 1Panel 与老网站，绝不覆盖！")
+        else:
             print(f"[2/4] 正在检查/安装 1Panel（安全入口: /{cfg.panel_entrance}，本地端口: {cfg.panel_port}）...")
             has_1p = vps.run("command -v 1pctl >/dev/null 2>&1 && echo YES || echo NO").stdout
             if "YES" not in has_1p:
@@ -169,22 +196,27 @@ def main() -> int:
                 print(f"  OK  1Panel 已安装，初始登录凭据已安全保存在服务器 {site_dir}/1panel_credentials.txt")
             else:
                 print("  OK  检测到服务器已安装 1Panel，直接复用")
-        else:
-            print("[2/4] 已按参数跳过 1Panel 安装")
 
         # 3. 写入 WordPress + MariaDB + Redis 容器栈（若已存在 credentials.env 则幂等复用）
         print("[3/4] 正在部署 WordPress + MariaDB + Redis 容器栈...")
         has_creds = vps.run(f"[ -f {shlex.quote(site_dir)}/credentials.env ] && echo YES || echo NO").stdout
         if "YES" not in has_creds:
+            site_port = _pick_free_port(vps, cfg.site_port)
             db_name = "wpdb"
             db_user = "wpuser"
             db_pass = _rand_secret(20)
             db_root = _rand_secret(24)
-            compose_yml = build_compose_yaml(cfg.domain, db_name, db_user, db_pass, db_root)
+            compose_yml = build_compose_yaml(cfg.domain, db_name, db_user, db_pass, db_root, site_port=site_port)
             b64_yml = base64.b64encode(compose_yml.encode("utf-8")).decode("ascii")
             b64_op = base64.b64encode(build_opcache_ini().encode("utf-8")).decode("ascii")
             b64_db = base64.b64encode(build_mariadb_cnf().encode("utf-8")).decode("ascii")
-            creds_txt = f"DB_NAME={db_name}\nDB_USER={db_user}\nDB_PASS={db_pass}\nDB_ROOT={db_root}\n"
+            creds_txt = (
+                f"SITE_PORT={site_port}\n"
+                f"DB_NAME={db_name}\n"
+                f"DB_USER={db_user}\n"
+                f"DB_PASS={db_pass}\n"
+                f"DB_ROOT={db_root}\n"
+            )
             b64_creds = base64.b64encode(creds_txt.encode("utf-8")).decode("ascii")
             vps.run(
                 f"mkdir -p {shlex.quote(site_dir)}/html {shlex.quote(site_dir)}/db_data {shlex.quote(site_dir)}/conf && "
@@ -195,6 +227,7 @@ def main() -> int:
                 f"chmod 600 {shlex.quote(site_dir)}/credentials.env",
                 check=True,
             )
+            print(f"  OK  已为 {cfg.domain} 自动分配独立本地端口：127.0.0.1:{site_port}（与 VPS 上其他站点完全隔离）")
 
         vps.run(f"cd {shlex.quote(site_dir)} && docker compose up -d", timeout=300, check=True)
 
