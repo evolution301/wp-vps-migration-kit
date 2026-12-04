@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.config import load_config
+from lib.cron_setup import install_wp_cron, read_site_port
 from lib.ssh_client import RemoteSSH
 
 
@@ -119,6 +120,10 @@ def build_compose_yaml(
       WORDPRESS_DB_USER: {db_user}
       WORDPRESS_DB_PASSWORD: {db_pass}
       WORDPRESS_CONFIG_EXTRA: |
+        if (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') {{
+            $_SERVER['HTTPS'] = 'on';
+        }}
+        define('DISABLE_WP_CRON', true);
         define('WP_REDIS_HOST', 'wp-redis');
         define('WP_REDIS_PORT', 6379);
         define('WP_REDIS_DATABASE', 0);
@@ -169,7 +174,8 @@ def main() -> int:
         print("[1/4] 正在检查/安装 Docker、Nginx 与常用工具（首次安装约需 1-2 分钟）...")
         vps.run(
             "export DEBIAN_FRONTEND=noninteractive; "
-            "apt-get update -qq && apt-get install -y -qq curl wget ca-certificates rsync sshpass; "
+            "apt-get update -qq && apt-get install -y -qq curl wget ca-certificates rsync sshpass cron; "
+            "systemctl enable --now cron >/dev/null 2>&1 || service cron start >/dev/null 2>&1 || true; "
             "command -v docker >/dev/null 2>&1 || curl -fsSL https://get.docker.com | sh; "
             "systemctl enable --now docker; "
             "p80=$(ss -tlnpH 'sport = :80' 2>/dev/null || true); "
@@ -249,7 +255,12 @@ def main() -> int:
         )
         print("  OK  WordPress + MariaDB + Redis 容器已启动并就绪")
 
-        # 4. 若为全新建站模式（MODE=fresh），自动完成 WordPress 初始化安装
+        # 4. 配置宿主机直连容器端口的系统 WP-Cron（绕过 80 端口 301 与 Cloudflare 403，且防重入）
+        effective_port = read_site_port(vps, cfg.domain, fallback=cfg.site_port or 8080)
+        cron_path, _ = install_wp_cron(vps, cfg.domain, effective_port, trigger_now=False)
+        print(f"  OK  已配置系统 WP-Cron：{cron_path}（每 5 分钟直连 127.0.0.1:{effective_port}/wp-cron.php）")
+
+        # 5. 若为全新建站模式（MODE=fresh），自动完成 WordPress 初始化安装
         if cfg.mode == "fresh":
             print("[4/4] 当前为全新建站模式，正在自动初始化空白 WordPress...")
             wp_pass = _rand_secret(16)
@@ -270,7 +281,8 @@ def main() -> int:
                 f">> {shlex.quote(site_dir)}/credentials.env",
                 check=True,
             )
-            print(f"  OK  空白 WordPress 已初始化完成，后台初始密码保存在服务器 {site_dir}/credentials.env")
+            _, cron_code = install_wp_cron(vps, cfg.domain, effective_port, trigger_now=True)
+            print(f"  OK  空白 WordPress 已初始化完成（WP-Cron 首测 HTTP {cron_code}），后台初始密码保存在服务器 {site_dir}/credentials.env")
         else:
             print("[4/4] 迁移模式容器底座已就绪，等待第 4 步从老主机拉取整站数据。")
 

@@ -18,6 +18,9 @@
    - **关键参数**：`opcache.memory_consumption=192`、`opcache.max_accelerated_files=20000`、`opcache.jit=1255`、`realpath_cache_size=4096K`。
 3. **MariaDB 缓冲池调优（`99-mariadb-speed.cnf`）**
    - **关键参数**：`innodb_buffer_pool_size=256M`（按你 VPS 内存大小可适当调到总内存的 25%–30%）、`innodb_flush_log_at_trx_commit=2`（大幅减少每次写表的磁盘阻塞）。
+4. **整页缓存与前端双 100 黄金搭档：[EvolutionCache](https://github.com/evolution301/EvolutionCache)**
+   - 本工具包配好 Redis + OPcache + 直连容器 WP-Cron 底座后，强烈建议直接在 WordPress 后台安装我们配套开源的 **[EvolutionCache](https://github.com/evolution301/EvolutionCache)**（从其 Releases 下载 `evolutioncache.zip` 上传激活即可，支持后续 GitHub 自动更新）：
+   - 下方列出的多尺寸 AVIF/WebP、LCP 首图 `preload`、YouTube/Vimeo Facade 封面壳、自动 Critical CSS、安全 JS 懒执行与自驱缓存预热均已内建在 EvolutionCache 中，且 `site-speed-core.php` 会自动与其协同避让，省去手工折腾！
 
 ---
 
@@ -79,3 +82,5 @@ Sitemap: https://你的域名/sitemap_index.xml
    - 清掉 Cloudflare 边缘缓存后，所有页面都是冷状态（`MISS`），马上访问或用脚本把核心页面 GET 两遍直到返回 `cf-cache-status: HIT`，不要让第一个客户替你扛冷回源。
 5. **搞好之后必须再去审查**：
    - 跑分 99 分 **不等于** 按钮都能点！每次提速或改版并清完缓存后，务必在电脑和手机上真正去点一下：菜单、表单、轮播箭头、弹窗、FAQ，并用 `scripts/06_verify_site.py` 跑一次独立复检。
+6. **系统 WP-Cron 严禁打 80 端口或公网域名**：
+   - 关闭内置 `WP-Cron`（`DISABLE_WP_CRON=true`）后，宿主机定时任务**必须直连该站点的容器本地端口**（`http://127.0.0.1:<SITE_PORT>/wp-cron.php`）并附带 `Host: <域名>` 与 `X-Forwarded-Proto: https`、`flock -n` 防重叠锁，绝不要打 80 端口（会被 OpenResty/Nginx 301 跳转）或带 `?doing_wp_cron=$(date +%s)` 伪锁参数，也不要用 `root` 身份在容器内执行 PHP 以免污染 `www-data` 权限（`scripts/01` 与 `scripts/05` 已全自动配齐并验 `200`）。

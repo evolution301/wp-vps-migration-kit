@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Site Speed, SEO & Security Core (Generic MU-Plugin)
  * Description: 通用脱敏版 WordPress 极限提速、GEO/robots.txt 极速短路由与安全加固核心模块。
- * Version: 1.1.0
+ * Version: 1.2.0
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -23,7 +23,8 @@ add_action( 'init', function () {
         return;
     }
 
-    $home = rtrim( home_url( '/' ), '/' );
+    $raw_home = function_exists( 'get_option' ) ? (string) get_option( 'home' ) : '';
+    $home     = rtrim( $raw_home !== '' ? $raw_home : home_url( '/' ), '/' );
     $body = implode( "\n", array(
         '# Managed by Site Speed Core MU-Plugin',
         'User-agent: *',
@@ -41,10 +42,16 @@ add_action( 'init', function () {
         'User-agent: OAI-SearchBot',
         'Allow: /',
         '',
+        'User-agent: ChatGPT-User',
+        'Allow: /',
+        '',
         'User-agent: PerplexityBot',
         'Allow: /',
         '',
         'User-agent: Claude-SearchBot',
+        'Allow: /',
+        '',
+        'User-agent: Claude-User',
         'Allow: /',
         '',
         'Sitemap: ' . $home . '/sitemap_index.xml',
@@ -99,6 +106,10 @@ add_filter( 'script_loader_tag', function ( $tag, $handle, $src ) {
     if ( is_admin() || is_user_logged_in() ) {
         return $tag;
     }
+    // 若已启用独立整页优化插件（如 EvolutionCache / WP Rocket / LiteSpeed），把 JS 调度权交给它避免重复处理
+    if ( defined( 'FEATHERCACHE_VERSION' ) || defined( 'WP_ROCKET_VERSION' ) || defined( 'LSCWP_V' ) ) {
+        return $tag;
+    }
     if ( strpos( $tag, 'defer' ) !== false || strpos( $tag, 'async' ) !== false ) {
         return $tag;
     }
@@ -109,6 +120,15 @@ add_filter( 'script_loader_tag', function ( $tag, $handle, $src ) {
         'wp-i18n',
         'wp-polyfill',
         'wp-api-fetch',
+        'wp-interactivity',
+        'wp-util',
+        'wp-element',
+        'underscore',
+        'backbone',
+        'lodash',
+        'react',
+        'trp-',
+        'translatepress',
         'elementor',
         'woocommerce',
         'wc-',
@@ -127,11 +147,14 @@ add_filter( 'script_loader_tag', function ( $tag, $handle, $src ) {
 }, 20, 3 );
 
 /**
- * 4. Contact Form 7 按页条件加载
- *    非表单页不加载 CF7 的 CSS 与 JS，首页/文章页更轻更快。
+ * 4. Contact Form 7 按页条件加载（默认保守开启保护，防止页脚/弹窗/Elementor 模板内嵌表单失效）
+ *    仅在确认全站没有页脚或全局弹窗表单时，在 wp-config.php 定义 define('SITE_SPEED_DEQUEUE_CF7', true); 开启。
  */
 add_action( 'wp_enqueue_scripts', function () {
     if ( is_admin() || ! function_exists( 'wpcf7_enqueue_scripts' ) ) {
+        return;
+    }
+    if ( ! defined( 'SITE_SPEED_DEQUEUE_CF7' ) || ! SITE_SPEED_DEQUEUE_CF7 ) {
         return;
     }
     global $post;
@@ -139,6 +162,7 @@ add_action( 'wp_enqueue_scripts', function () {
         has_shortcode( $post->post_content, 'contact-form-7' )
         || strpos( $post->post_content, 'wpcf7' ) !== false
     );
+    $has_cf7 = (bool) apply_filters( 'site_speed_has_cf7', $has_cf7, $post );
     if ( ! $has_cf7 ) {
         wp_dequeue_script( 'contact-form-7' );
         wp_dequeue_style( 'contact-form-7' );
@@ -176,6 +200,43 @@ add_action( 'send_headers', function () {
     if ( is_feed() ) {
         header( 'X-Robots-Tag: noindex, follow', true );
         return;
+    }
+
+    // 若已启用独立整页缓存插件，不覆盖其精确的 Cache-Control / Vary 策略
+    if ( defined( 'FEATHERCACHE_VERSION' ) || defined( 'WP_ROCKET_VERSION' ) || defined( 'LSCWP_V' ) ) {
+        return;
+    }
+
+    // 严禁对 Cron / AJAX / REST / 登录页 / 电商购物车与结账页 / 含会话 Cookie 的请求下发 public 共享缓存头
+    if (
+        ( defined( 'DOING_CRON' ) && DOING_CRON )
+        || ( defined( 'DOING_AJAX' ) && DOING_AJAX )
+        || ( defined( 'REST_REQUEST' ) && REST_REQUEST )
+    ) {
+        return;
+    }
+    $req_uri = isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '';
+    if ( preg_match( '#^/(?:wp-login\.php|wp-cron\.php|wp-json/|cart/?|checkout/?|my-account/?)#i', $req_uri ) ) {
+        return;
+    }
+    if (
+        ( function_exists( 'is_cart' ) && is_cart() )
+        || ( function_exists( 'is_checkout' ) && is_checkout() )
+        || ( function_exists( 'is_account_page' ) && is_account_page() )
+    ) {
+        return;
+    }
+    if ( ! empty( $_COOKIE ) && is_array( $_COOKIE ) ) {
+        foreach ( array_keys( $_COOKIE ) as $ck ) {
+            if (
+                strpos( $ck, 'wordpress_logged_in_' ) === 0
+                || strpos( $ck, 'woocommerce_items_in_cart' ) === 0
+                || strpos( $ck, 'wp_woocommerce_session_' ) === 0
+                || strpos( $ck, 'comment_author_' ) === 0
+            ) {
+                return;
+            }
+        }
     }
 
     if ( ! is_admin() && ! is_user_logged_in() && ! is_search() && ! is_404() ) {

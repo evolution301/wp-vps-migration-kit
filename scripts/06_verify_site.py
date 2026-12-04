@@ -13,12 +13,15 @@
 """
 import argparse
 import re
+import shlex
 import sys
 from pathlib import Path
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.config import load_config
+from lib.cron_setup import cron_file_path, read_site_port, verify_wp_cron_endpoint
+from lib.ssh_client import RemoteSSH
 
 
 def check_html_health(html: str, domain: str) -> list[str]:
@@ -52,9 +55,49 @@ def check_html_health(html: str, domain: str) -> list[str]:
     return issues
 
 
+def verify_vps_local_health(cfg, check_home_html: bool = False) -> list[str]:
+    """通过 SSH 直连容器本地端口校验 WP-Cron 配置/200 心跳（以及遇到 301 时补验首页 HTML）。"""
+    issues = []
+    try:
+        with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
+            site_port = read_site_port(vps, cfg.domain, fallback=cfg.site_port or 8080)
+            cpath = cron_file_path(cfg.domain)
+            has_cron = "YES" in vps.run(f"[ -f {shlex.quote(cpath)} ] && echo YES || echo NO", timeout=15).stdout
+            if not has_cron:
+                issues.append(f"缺少系统 WP-Cron 配置文件 {cpath}（请先运行 scripts/05_apply_wp_opt.py）")
+            else:
+                code = verify_wp_cron_endpoint(vps, cfg.domain, site_port)
+                print(f"  [{code:3s}] WP-Cron 直连容器 127.0.0.1:{site_port}/wp-cron.php ({cpath})")
+                if code != "200":
+                    issues.append(f"WP-Cron 直连容器返回异常状态码 {code}（期望 200）")
+
+            if check_home_html:
+                home_res = vps.run(
+                    f"curl -sS --max-time 25 -w '\\n__HTTP_CODE__:%{{http_code}}' "
+                    f"-H {shlex.quote(f'Host: {cfg.domain}')} -H 'X-Forwarded-Proto: https' "
+                    f"{shlex.quote(f'http://127.0.0.1:{site_port}/')}",
+                    timeout=35,
+                )
+                marker = "\n__HTTP_CODE__:"
+                if marker in home_res.stdout:
+                    body, code_str = home_res.stdout.rsplit(marker, 1)
+                    code_str = code_str.strip()
+                    print(f"  [{code_str:3s}] 容器直连首页 127.0.0.1:{site_port}/ ({len(body.encode('utf-8', errors='ignore'))} B)")
+                    if code_str != "200":
+                        issues.append(f"容器直连首页返回 HTTP {code_str}")
+                    else:
+                        issues.extend(check_html_health(body, cfg.domain))
+                else:
+                    issues.append("无法通过 SSH 直连容器端口获取首页 HTML")
+    except Exception as exc:
+        issues.append(f"SSH 校验容器健康度与 WP-Cron 失败：{exc}")
+    return issues
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="执行切流前预览校验或上线后独立二次审查")
     parser.add_argument("--pre-switch", action="store_true", help="切 DNS 前直连新 VPS 做预演校验")
+    parser.add_argument("--skip-ssh", action="store_true", help="跳过 SSH 侧 WP-Cron 与容器直连复核（仅测公网 HTTP）")
     args = parser.parse_args()
 
     cfg = load_config(require_source=False)
@@ -62,6 +105,7 @@ def main() -> int:
 
     if args.pre_switch:
         print(f"=== 切流前新 VPS 直连预演验收 | VPS={cfg.vps_host} | Host={cfg.domain} ===\n")
+        home_html_checked = False
         for path in ("/", "/wp-login.php"):
             url = f"http://{cfg.vps_host}{path}"
             try:
@@ -75,10 +119,15 @@ def main() -> int:
                 if resp.status_code not in (200, 301, 302):
                     failures.append(f"直连 {path} 返回异常状态码 {resp.status_code}")
                 elif path == "/" and resp.status_code == 200:
+                    home_html_checked = True
                     for err in check_html_health(resp.text, cfg.domain):
                         failures.append(err)
             except Exception as exc:
                 failures.append(f"无法直连新 VPS {path}：{exc}")
+
+        if not args.skip_ssh:
+            # 若 80 端口因 HTTPS 强制跳转返回 301/302，改从容器本地端口补验完整首页 HTML + WP-Cron 200
+            failures.extend(verify_vps_local_health(cfg, check_home_html=not home_html_checked))
     else:
         print(f"=== 上线后独立二次审查 | https://{cfg.domain}/ ===\n")
         targets = [
@@ -104,6 +153,9 @@ def main() -> int:
                         failures.append(err)
             except Exception as exc:
                 failures.append(f"{label} 访问失败（{url}）：{exc}")
+
+        if not args.skip_ssh:
+            failures.extend(verify_vps_local_health(cfg, check_home_html=False))
 
     if failures:
         print("\n❌ 验收发现以下问题，请先处理：")

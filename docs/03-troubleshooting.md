@@ -9,3 +9,4 @@
 | **打开网站提示重定向次数过多（ERR_TOO_MANY_REDIRECTS）** | Cloudflare SSL 模式停留在 `Flexible`（而新服务器已经配了 HTTPS）。 | 运行 `python -X utf8 scripts/04_cf_optimize.py` 自动把 SSL 模式改成 `Full (Strict)`，并清一次缓存。 |
 | **切完域名后看到的还是老网站** | 本地电脑 DNS 缓存或 Cloudflare 边缘缓存还没刷新。 | 等待 1–5 分钟，或在电脑打开无痕窗口访问，并运行 `python -X utf8 scripts/04_cf_optimize.py --purge-only`。 |
 | **想紧急切回老主机** | 只需要把 Cloudflare 的 A 记录改回老主机 IP。 | 老主机全程未被改动，登录 Cloudflare → DNS 把 `@` 和 `www` 改回老主机 IP，30 秒内即恢复原状！ |
+| **定时发文、缓存预热、翻译队列或自动更新一直不跑（WP-Cron 失灵）** | 开启 `DISABLE_WP_CRON` 后，如果宿主机 crontab 去请求 `http://127.0.0.1/wp-cron.php`（80 端口 OpenResty/Nginx）会被 301 跳 HTTPS，打公网又会被 Cloudflare 拦成 403；传 `?doing_wp_cron=$(date +%s)` 还会与 WP 锁冲突。 | 运行 `python -X utf8 scripts/05_apply_wp_opt.py` 自动在 `/etc/cron.d/wp-cron-<域名>` 写入直连容器端口 `http://127.0.0.1:<SITE_PORT>/wp-cron.php`（带 `Host` + `X-Forwarded-Proto: https` + `flock` 锁），并现场验证返回 `HTTP 200`。 |

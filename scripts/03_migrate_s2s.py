@@ -165,13 +165,15 @@ def main() -> int:
         print(f"  OK  检测到原站数据表前缀：{table_prefix}")
 
         # 4. 服务器对服务器直传 wp-content（优先 rsync 断点续传，缺失时自动降级 tar 管道）
-        print("[3/5] 正在服务器对服务器高速同步 wp-content（主题、插件与媒体库）...")
+        #    排除旧主机缓存与 drop-in（advanced-cache.php / object-cache.php），防止 Breeze/SG/LiteSpeed 残留导致新容器 500 白屏
+        print("[3/5] 正在服务器对服务器高速同步 wp-content（主题、插件与媒体库，自动剔除老主机缓存残留）...")
         has_rsync = vps.run(f"{prefix} {target} 'command -v rsync >/dev/null && echo YES || echo NO'").stdout
         if "YES" in has_rsync:
             if cfg.src_provider == "siteground":
                 rsh = f"ssh -i {MIGRATION_KEY} -o BatchMode=yes -o StrictHostKeyChecking=no -p {cfg.src_port}"
                 rsync_cmd = (
                     f"rsync -az --exclude='cache/*' --exclude='*.log' "
+                    f"--exclude='advanced-cache.php' --exclude='object-cache.php' "
                     f"-e {shlex.quote(rsh)} "
                     f"{shlex.quote(cfg.src_user)}@{shlex.quote(cfg.src_host)}:{shlex.quote(wp_path)}/wp-content/ "
                     f"{shlex.quote(site_dir)}/html/wp-content/"
@@ -181,13 +183,18 @@ def main() -> int:
                 rsync_cmd = (
                     f"SSHPASS={shlex.quote(cfg.src_pass)} sshpass -e "
                     f"rsync -az --exclude='cache/*' --exclude='*.log' "
+                    f"--exclude='advanced-cache.php' --exclude='object-cache.php' "
                     f"-e {shlex.quote(rsh)} "
                     f"{shlex.quote(cfg.src_user)}@{shlex.quote(cfg.src_host)}:{shlex.quote(wp_path)}/wp-content/ "
                     f"{shlex.quote(site_dir)}/html/wp-content/"
                 )
             vps.run(rsync_cmd, timeout=1800, check=True)
         else:
-            tar_cmd = f"cd {shlex.quote(wp_path)} && tar --exclude='wp-content/cache/*' -czf - wp-content"
+            tar_cmd = (
+                f"cd {shlex.quote(wp_path)} && "
+                "tar --exclude='wp-content/cache/*' --exclude='wp-content/advanced-cache.php' "
+                "--exclude='wp-content/object-cache.php' -czf - wp-content"
+            )
             vps.run(
                 f"{prefix} {target} {shlex.quote(tar_cmd)} | tar -xzf - -C {shlex.quote(site_dir)}/html/",
                 timeout=1800,

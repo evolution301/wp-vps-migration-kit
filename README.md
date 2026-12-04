@@ -60,6 +60,19 @@ AI 会立刻开始向你提问，你只需要照着提示把信息发给它即�
 | **全球加速与防护** | **Cloudflare（官方 `cf` CLI 浏览器弹链一键授权）** | 弹一个链接在浏览器点一下 Allow 就拿到权限，不用折腾各家软件不统一的 MCP，也不用手动勾权限复制 Token（同时兼容 API Token 备选）。 |
 | **服务器对服务器直传** | **SSH + rsync / tar 管道** | 老主机直接把文件传给新 VPS，就像快递从仓库直发新仓库，不用绕回你家里再寄出。 |
 | **代码级提速** | **独立 `mu-plugin`（`site-speed-core.php`）** | 像“外挂涡轮增压器”，随时可开关、不破坏你买的任何商业主题或插件。 |
+| **整页缓存与前端双 100（官方搭档）** | **[EvolutionCache](https://github.com/evolution301/EvolutionCache)** | 本团队专为这套 VPS 架构打造的开源整页缓存与前端双 100 加速插件（零许可证、零遥测、支持 GitHub 自动更新）；与本项目自动配好的 Redis + OPcache + 直连容器 WP-Cron 深度协同，且 `site-speed-core.php` 已内置自动避让、零冲突！ |
+
+---
+
+## 推荐黄金搭档：装完网站后一键配齐双 100 缓存插件
+
+本工具包帮你把**服务器底层底座**（Docker WordPress + MariaDB + Redis + OPcache + 防 301/403 的直连系统 WP-Cron + Cloudflare）一步拉满；上线后推荐直接在 WordPress 后台安装我们配套开源的整页缓存与前端加速引擎：
+
+👉 **[EvolutionCache（GitHub 官方仓库）](https://github.com/evolution301/EvolutionCache)**
+
+- **开箱冲刺 PageSpeed 手机/桌面双 95–100 分**：纯体 Brotli/Gzip 静态直出、SWR 后台静默更新、自动 Critical CSS、首次点击即开的 JS 延迟引擎、异步多断点 AVIF/WebP 转码队列、LCP 首图与 CLS 零抖动保护；
+- **全生态兼容 & AI 可接管**：原生兼容 Elementor / Hello Elementor、Gutenberg、WooCommerce、TranslatePress / WPML / Polylang 多语种，并支持 REST API / WP-CLI 与 WordPress 原生一键自动更新；
+- **与本项目无缝协同**：本项目已为你自动配好直连容器端口的系统 WP-Cron（保障 EvolutionCache 自动预热与 AVIF/WebP 队列全天候运行），`site-speed-core.php` 检测到 EvolutionCache 启用后会自动让出 JS 与缓存头控制权，**无需额外设置、零冲突**。
 
 ---
 

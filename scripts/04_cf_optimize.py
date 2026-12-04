@@ -60,20 +60,51 @@ def main() -> int:
 
         ssl_mode = "full"
         with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
-            cert_res = vps.run(
-                f"certbot --nginx -d {shlex.quote(cfg.domain)} -d www.{shlex.quote(cfg.domain)} "
-                f"--non-interactive --agree-tos -m {shlex.quote(cfg.admin_email)} --redirect",
-                timeout=180,
-            )
-            if cert_res.code == 0:
-                print("  OK  源站 Let's Encrypt HTTPS 证书签发成功（可开启 SSL Full Strict）")
-                ssl_mode = "strict"
-            else:
-                print(
-                    "  [提示] 源站证书暂未立即签发（可能 DNS 尚未完全传播），先采用 Cloudflare SSL Flexible 保证站点可访问。\n"
-                    f"  详情：{(cert_res.stderr or cert_res.stdout)[:180]}"
+            p80 = vps.run("ss -tlnpH 'sport = :80' 2>/dev/null || true", timeout=20).stdout.lower()
+            has_certbot = "YES" in vps.run("command -v certbot >/dev/null 2>&1 && echo YES || echo NO", timeout=15).stdout
+            managed_by_other = any(k in p80 for k in ("docker-proxy", "openresty", "caddy", "litespeed")) and "nginx" not in p80
+
+            if has_certbot and not managed_by_other:
+                cert_res = vps.run(
+                    f"certbot --nginx -d {shlex.quote(cfg.domain)} -d www.{shlex.quote(cfg.domain)} "
+                    f"--non-interactive --agree-tos -m {shlex.quote(cfg.admin_email)} --redirect",
+                    timeout=180,
                 )
-                ssl_mode = "flexible"
+                if cert_res.code == 0:
+                    print("  OK  源站 Let's Encrypt HTTPS 证书签发成功（可开启 SSL Full Strict）")
+                    ssl_mode = "strict"
+                else:
+                    print(
+                        "  [提示] Certbot 暂未立即签发证书，正在探测源站 443 端口是否已有可用证书..."
+                    )
+                    ssl_mode = ""
+            else:
+                print("  [检测] 80/443 端口由 1Panel OpenResty/其他网关管理，跳过系统 certbot --nginx，改为探测源站 443 证书状态...")
+                ssl_mode = ""
+
+            if not ssl_mode:
+                strict_ok = vps.run(
+                    f"curl -fsSI --max-time 10 --resolve {shlex.quote(cfg.domain)}:443:127.0.0.1 "
+                    f"https://{shlex.quote(cfg.domain)}/ >/dev/null 2>&1 && echo STRICT_OK || echo NO",
+                    timeout=20,
+                ).stdout
+                full_ok = vps.run(
+                    f"curl -ksSI --max-time 10 --resolve {shlex.quote(cfg.domain)}:443:127.0.0.1 "
+                    f"https://{shlex.quote(cfg.domain)}/ >/dev/null 2>&1 && echo FULL_OK || echo NO",
+                    timeout=20,
+                ).stdout
+                if "STRICT_OK" in strict_ok:
+                    print("  OK  源站 443 已有受信任 HTTPS 证书，启用 SSL Full (Strict)")
+                    ssl_mode = "strict"
+                elif "FULL_OK" in full_ok:
+                    print("  OK  源站 443 已启用 HTTPS（自签/源站证书），启用 SSL Full（绝不降级 Flexible 防止 301 死循环）")
+                    ssl_mode = "full"
+                else:
+                    print(
+                        "  [注意] 源站 443 尚未监听 HTTPS，临时采用 Cloudflare SSL Flexible 保证可访问；\n"
+                        "  请在 1Panel 为主域名签发证书后重跑 python -X utf8 scripts/04_cf_optimize.py 切到 Full (Strict)！"
+                    )
+                    ssl_mode = "flexible"
 
         # 3. 切回橙云代理享受全球 CDN 加速与防火墙保护
         cf.upsert_a_record(zone_id, cfg.domain, cfg.vps_host, proxied=True)

@@ -58,6 +58,16 @@ def build_wp_nginx_conf(domain: str, site_port: int = 8080) -> str:
     gzip_min_length 1024;
     gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml font/woff2;
 
+    # 保留 Cloudflare 传入的 HTTPS 协议头与真实访客 IP（直连时优雅回落到 $scheme / $remote_addr）
+    set $wp_proto $scheme;
+    if ($http_x_forwarded_proto = "https") {{
+        set $wp_proto "https";
+    }}
+    set $client_real_ip $remote_addr;
+    if ($http_cf_connecting_ip != "") {{
+        set $client_real_ip $http_cf_connecting_ip;
+    }}
+
     # 直接拦截常见漏洞扫描路径，不让垃圾请求打进 PHP 拖慢网站
     location ~* ^/(?:xmlrpc\\.php|readme\\.html|license\\.txt|wp-config\\.php|\\.env|\\.git) {{
         return 444;
@@ -67,9 +77,9 @@ def build_wp_nginx_conf(domain: str, site_port: int = 8080) -> str:
     location ~* \\.(?:webp|avif|jpg|jpeg|png|gif|ico|svg|woff2|woff|css|js)$ {{
         proxy_pass http://127.0.0.1:{site_port};
         proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $http_cf_connecting_ip;
+        proxy_set_header X-Real-IP $client_real_ip;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $wp_proto;
         expires 365d;
         add_header Cache-Control "public, max-age=31536000, immutable";
     }}
@@ -77,9 +87,9 @@ def build_wp_nginx_conf(domain: str, site_port: int = 8080) -> str:
     location / {{
         proxy_pass http://127.0.0.1:{site_port};
         proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $http_cf_connecting_ip;
+        proxy_set_header X-Real-IP $client_real_ip;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $wp_proto;
         proxy_read_timeout 120s;
     }}
 }}
