@@ -84,3 +84,7 @@ Sitemap: https://你的域名/sitemap_index.xml
    - 跑分 99 分 **不等于** 按钮都能点！每次提速或改版并清完缓存后，务必在电脑和手机上真正去点一下：菜单、表单、轮播箭头、弹窗、FAQ，并用 `scripts/06_verify_site.py` 跑一次独立复检。
 6. **系统 WP-Cron 严禁打 80 端口或公网域名**：
    - 关闭内置 `WP-Cron`（`DISABLE_WP_CRON=true`）后，宿主机定时任务**必须直连该站点的容器本地端口**（`http://127.0.0.1:<SITE_PORT>/wp-cron.php`）并附带 `Host: <域名>` 与 `X-Forwarded-Proto: https`、`flock -n` 防重叠锁，绝不要打 80 端口（会被 OpenResty/Nginx 301 跳转）或带 `?doing_wp_cron=$(date +%s)` 伪锁参数，也不要用 `root` 身份在容器内执行 PHP 以免污染 `www-data` 权限（`scripts/01` 与 `scripts/05` 已全自动配齐并验 `200`）。
+7. **宿主机维护脚本严禁不带 `-u www-data` 进 WP 容器**：
+   - 凡宿主机 `/etc/cron.d/` 或手工运维脚本需要调用容器内 `wp` / `php`，必须写成 **`docker exec -u www-data <容器名> wp ...`**；否则一旦 `root` 创建了 `wp-content/cache/feathercache/{d,m,index}`，Apache `www-data` 将无法写入页面缓存。可用 `scripts/07_harden_host.py` 与 `scripts/06_verify_site.py --security-audit` 定期巡检。
+8. **Nginx / OpenResty 与容器内双重安全防线**：
+   - `02_setup_1panel_domain.py` 与 `01_vps_bootstrap.py` 已从网关与 Apache 引擎两层同时封锁 `uploads/cache/*.php`、`evolution-translate/` 与 `feathercache/` 私有目录（仅放行 `assets/` 且内嵌禁隐藏文件与 `.php`），并配齐 Cloudflare 真实 IP 信任链 + `mod_remoteip` + `limit_req` 防爆破限流。使用 1Panel OpenResty 时直接粘入自动生成的 `/opt/wp-site/<域名>/openresty-security-snippet.conf` 即可。

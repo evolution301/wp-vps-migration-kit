@@ -113,15 +113,19 @@ def main() -> int:
     else:
         ssl_mode = "strict"
 
-    # 4. 开启 Cloudflare 免费版核心提速与安全项
+    # 4. 开启 Cloudflare 免费版核心提速与安全项（显式关闭 Rocket Loader 防破坏现代 JS 与 EvolutionCache/Translate）
     print("[3/4] 正在开启 Cloudflare 免费加速与安全参数...")
     settings = [
         ("ssl", ssl_mode),
+        ("min_tls_version", "1.2"),
+        ("tls_1_3", "on"),
         ("always_use_https", "on"),
         ("automatic_https_rewrites", "on"),
+        ("browser_check", "on"),
         ("brotli", "on"),
         ("http3", "on"),
         ("0rtt", "on"),
+        ("rocket_loader", "off"),
     ]
     for key, val in settings:
         try:

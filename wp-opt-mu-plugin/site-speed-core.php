@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Site Speed, SEO & Security Core (Generic MU-Plugin)
  * Description: 通用脱敏版 WordPress 极限提速、GEO/robots.txt 极速短路由与安全加固核心模块。
- * Version: 1.2.0
+ * Version: 1.3.0
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -129,6 +129,10 @@ add_filter( 'script_loader_tag', function ( $tag, $handle, $src ) {
         'react',
         'trp-',
         'translatepress',
+        'evot-',
+        'evolution-translate',
+        'evolutioncache',
+        'feathercache',
         'elementor',
         'woocommerce',
         'wc-',
@@ -196,6 +200,7 @@ add_action( 'send_headers', function () {
     header( 'X-Content-Type-Options: nosniff' );
     header( 'Referrer-Policy: strict-origin-when-cross-origin' );
     header( 'X-Frame-Options: SAMEORIGIN' );
+    header( 'Permissions-Policy: camera=(), microphone=(), geolocation=()' );
 
     if ( is_feed() ) {
         header( 'X-Robots-Tag: noindex, follow', true );
@@ -245,4 +250,33 @@ add_action( 'send_headers', function () {
             header( 'Cache-Control: public, max-age=600, s-maxage=600, stale-while-revalidate=86400' );
         }
     }
+} );
+
+/**
+ * 7. 匿名用户枚举防护（阻止扫描器通过 /?author=1 或 /wp-json/wp/v2/users 探测管理员登录名）
+ *    已登录管理员/编辑与区块编辑器完全不受影响；如需放开可在 wp-config.php 定义对应常量。
+ */
+add_action( 'template_redirect', function () {
+    if ( defined( 'SITE_SPEED_ALLOW_AUTHOR_QUERY' ) && SITE_SPEED_ALLOW_AUTHOR_QUERY ) {
+        return;
+    }
+    if ( is_admin() || is_user_logged_in() ) {
+        return;
+    }
+    if ( isset( $_GET['author'] ) && preg_match( '/^\d+$/', (string) $_GET['author'] ) ) {
+        status_header( 403 );
+        header( 'X-Robots-Tag: noindex, nofollow' );
+        exit;
+    }
+}, 1 );
+
+add_filter( 'rest_endpoints', function ( $endpoints ) {
+    if ( defined( 'SITE_SPEED_ALLOW_ANON_USERS_REST' ) && SITE_SPEED_ALLOW_ANON_USERS_REST ) {
+        return $endpoints;
+    }
+    if ( ! is_user_logged_in() ) {
+        unset( $endpoints['/wp/v2/users'] );
+        unset( $endpoints['/wp/v2/users/(?P<id>[\d]+)'] );
+    }
+    return $endpoints;
 } );

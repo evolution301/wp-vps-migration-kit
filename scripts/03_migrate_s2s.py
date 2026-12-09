@@ -130,6 +130,8 @@ def main() -> int:
         return 0
 
     site_dir = f"/opt/wp-site/{cfg.domain}"
+    backup_dir = f"/opt/wp-backups/{cfg.domain}"
+    dump_file = f"{backup_dir}/source_db.sql.gz"
     safe = cfg.domain.replace(".", "-")
     prefix = _ssh_prefix(cfg)
     target = f"{shlex.quote(cfg.src_user)}@{shlex.quote(cfg.src_host)}"
@@ -142,21 +144,23 @@ def main() -> int:
         wp_path = _detect_wp_path(vps, cfg)
         print(f"  OK  定位到老主机站点路径：{wp_path}")
 
-        # 2. 解析老主机 wp-config.php 里的数据库信息并只读导出 SQL 压缩流到新 VPS
-        print("[2/5] 正在从老主机只读导出数据库并流式传输到新 VPS（不修改老主机）...")
+        # 2. 解析老主机 wp-config.php 里的数据库信息并只读导出 SQL 压缩流到新 VPS（存入远离 Web 根目录的 /opt/wp-backups/ 且锁 600）
+        print("[2/5] 正在从老主机只读导出数据库并流式传输到新 VPS 隔离备份目录（不修改老主机）...")
         dump_b64 = base64.b64encode(REMOTE_DUMP_PHP.encode("utf-8")).decode("ascii")
         dump_remote_cmd = f"cd {shlex.quote(wp_path)} && echo {dump_b64} | base64 -d | php"
         vps.run(
-            f"{prefix} {target} {shlex.quote(dump_remote_cmd)} > {shlex.quote(site_dir)}/source_db.sql.gz",
+            f"mkdir -p {shlex.quote(backup_dir)} && chmod 700 {shlex.quote(backup_dir)} && "
+            f"{prefix} {target} {shlex.quote(dump_remote_cmd)} > {shlex.quote(dump_file)} && "
+            f"chmod 600 {shlex.quote(dump_file)}",
             timeout=600,
             check=True,
         )
-        sql_size = vps.run(f"stat -c %s {shlex.quote(site_dir)}/source_db.sql.gz").stdout.strip()
+        sql_size = vps.run(f"stat -c %s {shlex.quote(dump_file)}").stdout.strip()
         if not sql_size.isdigit() or int(sql_size) < 1024:
             raise RuntimeError(
                 f"导出的数据库文件异常偏小（{sql_size} 字节），请检查老主机是否支持 mysqldump 或 wp-config.php 格式。"
             )
-        print(f"  OK  数据库已直传至新 VPS（压缩后 {int(sql_size) // 1024} KB）")
+        print(f"  OK  数据库已直传至隔离备份目录 {dump_file}（压缩后 {int(sql_size) // 1024} KB，权限 600）")
 
         # 3. 提取老主机数据表前缀（table_prefix）
         prefix_b64 = base64.b64encode(REMOTE_PREFIX_PHP.encode("utf-8")).decode("ascii")
@@ -202,21 +206,20 @@ def main() -> int:
             )
         print("  OK  wp-content 全部同步完成")
 
-        # 5. 导入数据库到新 VPS 容器并同步表前缀与文件权限
+        # 5. 导入数据库到新 VPS 容器并同步表前缀与文件权限（严格拆开 chown 与 -u www-data 的 wp-cli 调用）
         print("[4/5] 正在把数据库导入新 VPS 容器并修复权限...")
         vps.run(
-            f"gunzip -c {shlex.quote(site_dir)}/source_db.sql.gz | "
+            f"gunzip -c {shlex.quote(dump_file)} | "
             f"docker exec -i {safe}-db sh -c "
             f"'BIN=$(command -v mariadb || command -v mysql); \"$BIN\" -u\"$MARIADB_USER\" -p\"$MARIADB_PASSWORD\" \"$MARIADB_DATABASE\"'",
             timeout=600,
             check=True,
         )
-        # 安全校验表前缀只含字母/数字/下划线，避免注入，再用 wp-cli 精准写入 wp-config.php
+        # 安全校验表前缀只含字母/数字/下划线，避免注入；先修属主，再严格以 -u www-data 调 wp-cli
         safe_prefix = "".join(ch for ch in table_prefix if ch.isalnum() or ch == "_") or "wp_"
         vps.run(
-            f"docker exec {safe}-web sh -c '"
-            f"chown -R www-data:www-data /var/www/html/wp-content && "
-            f"su -s /bin/sh www-data -c \"wp config set table_prefix {safe_prefix} --type=variable --path=/var/www/html\"'",
+            f"docker exec {safe}-web chown -R www-data:www-data /var/www/html/wp-content && "
+            f"docker exec -u www-data {safe}-web wp config set table_prefix {safe_prefix} --type=variable --path=/var/www/html",
             timeout=180,
             check=True,
         )

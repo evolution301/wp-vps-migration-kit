@@ -33,7 +33,7 @@ def _rand_secret(length: int = 22) -> str:
 
 
 def build_opcache_ini() -> str:
-    """生成生产级 PHP 8.2 OPcache + JIT 加速配置（可让动态 TTFB 直接砍半）。"""
+    """生成生产级 PHP 8.2 OPcache + JIT 加速与安全隐身配置（动态 TTFB 砍半 + 禁止泄露版本与路径）。"""
     return """[opcache]
 opcache.enable=1
 opcache.memory_consumption=192
@@ -46,12 +46,67 @@ opcache.jit=1255
 opcache.jit_buffer_size=64M
 
 [php]
+expose_php=Off
+display_errors=Off
+display_startup_errors=Off
+log_errors=On
 memory_limit=256M
 upload_max_filesize=64M
 post_max_size=64M
 max_execution_time=120
 realpath_cache_size=4096K
 realpath_cache_ttl=600
+"""
+
+
+def build_apache_security_conf() -> str:
+    """生成 Docker Apache 容器内底线安全配置（即使脱离系统 Nginx 走 1Panel OpenResty/Caddy 也能兜底）。
+
+    职责：
+      1. 隐藏 Apache 版本号（ServerTokens Prod / ServerSignature Off）；
+      2. 启用 mod_remoteip 仅信任本地与 Docker 内网网段传来的 X-Real-IP，让 PHP 内 REMOTE_ADDR
+         还原为真实访客 IP（防止 EvolutionCache / EvolutionTranslate IP 限流将所有访客误算成 172.x 网关自锁）；
+      3. 彻底禁止 wp-content/uploads、wp-content/cache、wp-content/upgrade 执行任何 PHP；
+      4. 封死 EvolutionTranslate 编译快照目录与 EvolutionCache 私有缓存目录（仅放行 assets/ 非隐藏非 PHP 资产）。
+    """
+    return """ServerTokens Prod
+ServerSignature Off
+
+<IfModule mod_remoteip.c>
+    RemoteIPHeader X-Real-IP
+    RemoteIPInternalProxy 127.0.0.1
+    RemoteIPInternalProxy ::1
+    RemoteIPInternalProxy 10.0.0.0/8
+    RemoteIPInternalProxy 172.16.0.0/12
+    RemoteIPInternalProxy 192.168.0.0/16
+</IfModule>
+
+# 禁止上传/缓存/升级目录执行 PHP（防 Webshell 与编译快照直访）
+<DirectoryMatch "^/var/www/html/wp-content/(?:uploads|cache|upgrade)(?:/|$)">
+    Options -Indexes -ExecCGI
+    <IfModule mod_php.c>
+        php_flag engine off
+    </IfModule>
+    <FilesMatch "\\.(?i:ph(?:p[0-9]?|tml|ar)|pht)$">
+        Require all denied
+    </FilesMatch>
+</DirectoryMatch>
+
+# 封死 EvolutionTranslate 编译态 PHP 快照目录
+<DirectoryMatch "^/var/www/html/wp-content/cache/evolution-translate(?:/|$)">
+    Require all denied
+</DirectoryMatch>
+
+# 封死 EvolutionCache 私有缓存目录（config.php / config.json / HTML 缓存），仅放行 assets/ 静态打包资产
+<DirectoryMatch "^/var/www/html/wp-content/cache/feathercache(?:/|$)">
+    Require all denied
+</DirectoryMatch>
+<DirectoryMatch "^/var/www/html/wp-content/cache/feathercache/assets(?:/|$)">
+    Require all granted
+    <FilesMatch "(?:^\\.|\\.(?i:ph(?:p[0-9]?|tml|ar)|pht)$)">
+        Require all denied
+    </FilesMatch>
+</DirectoryMatch>
 """
 
 
@@ -82,6 +137,10 @@ def build_compose_yaml(
     image: mariadb:11.4
     container_name: {safe}-db
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    pids_limit: 200
     environment:
       MARIADB_DATABASE: {db_name}
       MARIADB_USER: {db_user}
@@ -100,6 +159,10 @@ def build_compose_yaml(
     image: redis:7-alpine
     container_name: {safe}-redis
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 320m
+    pids_limit: 100
     # 纯内存对象缓存：关闭磁盘快照（--save "" --appendonly no），防止持久化刷盘拖慢 VPS IO
     command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
 
@@ -107,6 +170,10 @@ def build_compose_yaml(
     image: wordpress:php8.2-apache
     container_name: {safe}-web
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    pids_limit: 200
     depends_on:
       wp-db:
         condition: service_healthy
@@ -135,6 +202,7 @@ def build_compose_yaml(
     volumes:
       - ./html:/var/www/html
       - ./conf/99-opcache-speed.ini:/usr/local/etc/php/conf.d/99-opcache-speed.ini:ro
+      - ./conf/99-apache-security.conf:/etc/apache2/conf-enabled/99-apache-security.conf:ro
 """
 
 
@@ -224,6 +292,7 @@ def main() -> int:
             compose_yml = build_compose_yaml(cfg.domain, db_name, db_user, db_pass, db_root, site_port=site_port)
             b64_yml = base64.b64encode(compose_yml.encode("utf-8")).decode("ascii")
             b64_op = base64.b64encode(build_opcache_ini().encode("utf-8")).decode("ascii")
+            b64_ap = base64.b64encode(build_apache_security_conf().encode("utf-8")).decode("ascii")
             b64_db = base64.b64encode(build_mariadb_cnf().encode("utf-8")).decode("ascii")
             creds_txt = (
                 f"SITE_PORT={site_port}\n"
@@ -233,27 +302,32 @@ def main() -> int:
                 f"DB_ROOT={db_root}\n"
             )
             b64_creds = base64.b64encode(creds_txt.encode("utf-8")).decode("ascii")
+            backup_dir = f"/opt/wp-backups/{cfg.domain}"
             vps.run(
-                f"mkdir -p {shlex.quote(site_dir)}/html {shlex.quote(site_dir)}/db_data {shlex.quote(site_dir)}/conf && "
+                f"mkdir -p {shlex.quote(site_dir)}/html {shlex.quote(site_dir)}/db_data {shlex.quote(site_dir)}/conf {shlex.quote(backup_dir)} && "
+                f"chmod 700 {shlex.quote(backup_dir)} && "
                 f"echo {b64_op} | base64 -d > {shlex.quote(site_dir)}/conf/99-opcache-speed.ini && "
+                f"echo {b64_ap} | base64 -d > {shlex.quote(site_dir)}/conf/99-apache-security.conf && "
                 f"echo {b64_db} | base64 -d > {shlex.quote(site_dir)}/conf/99-mariadb-speed.cnf && "
                 f"echo {b64_yml} | base64 -d > {shlex.quote(site_dir)}/docker-compose.yml && "
                 f"echo {b64_creds} | base64 -d > {shlex.quote(site_dir)}/credentials.env && "
                 f"chmod 600 {shlex.quote(site_dir)}/credentials.env",
                 check=True,
             )
-            print(f"  OK  已为 {cfg.domain} 自动分配独立本地端口：127.0.0.1:{site_port}（与 VPS 上其他站点完全隔离）")
+            print(f"  OK  已为 {cfg.domain} 自动分配独立本地端口：127.0.0.1:{site_port}（与 VPS 上其他站点完全隔离，备份隔离目录：{backup_dir}）")
 
         vps.run(f"cd {shlex.quote(site_dir)} && docker compose up -d", timeout=300, check=True)
 
-        # 在 wp-web 容器内安装 wp-cli（方便后续建站、换域名、装 Redis 插件）
+        # 在 wp-web 容器内启用 mod_remoteip（还原真实访客 IP）并安装 wp-cli（仅做二进制写入，不运行 php/wp）
         vps.run(
-            f"docker exec {safe}-web sh -c 'command -v wp >/dev/null 2>&1 || "
-            f"(curl -sSL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o /usr/local/bin/wp && chmod +x /usr/local/bin/wp)'",
+            f"docker exec {safe}-web sh -c '"
+            f"(a2query -m remoteip >/dev/null 2>&1 || (a2enmod remoteip >/dev/null && apache2ctl graceful)) && "
+            f"(command -v wp >/dev/null 2>&1 || "
+            f"(curl -sSL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o /usr/local/bin/wp && chmod +x /usr/local/bin/wp))'",
             timeout=120,
             check=True,
         )
-        print("  OK  WordPress + MariaDB + Redis 容器已启动并就绪")
+        print("  OK  WordPress + MariaDB + Redis 容器已启动（已启用 mod_remoteip 与容器内安全防线）")
 
         # 4. 配置宿主机直连容器端口的系统 WP-Cron（绕过 80 端口 301 与 Cloudflare 403，且防重入）
         effective_port = read_site_port(vps, cfg.domain, fallback=cfg.site_port or 8080)

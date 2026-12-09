@@ -60,7 +60,9 @@ AI 会立刻开始向你提问，你只需要照着提示把信息发给它即�
 | **全球加速与防护** | **Cloudflare（官方 `cf` CLI 浏览器弹链一键授权）** | 弹一个链接在浏览器点一下 Allow 就拿到权限，不用折腾各家软件不统一的 MCP，也不用手动勾权限复制 Token（同时兼容 API Token 备选）。 |
 | **服务器对服务器直传** | **SSH + rsync / tar 管道** | 老主机直接把文件传给新 VPS，就像快递从仓库直发新仓库，不用绕回你家里再寄出。 |
 | **代码级提速** | **独立 `mu-plugin`（`site-speed-core.php`）** | 像“外挂涡轮增压器”，随时可开关、不破坏你买的任何商业主题或插件。 |
-| **整页缓存与前端双 100（官方搭档）** | **[EvolutionCache](https://github.com/evolution301/EvolutionCache)** | 本团队专为这套 VPS 架构打造的开源整页缓存与前端双 100 加速插件（零许可证、零遥测、支持 GitHub 自动更新）；与本项目自动配好的 Redis + OPcache + 直连容器 WP-Cron 深度协同，且 `site-speed-core.php` 已内置自动避让、零冲突！ |
+| **整页缓存与前端双 100（官方搭档）** | **[EvolutionCache](https://github.com/evolution301/EvolutionCache)** | 本团队专为这套 VPS 架构打造的开源整页缓存与前端双 100 加速插件（零许可证、零遥测、支持 GitHub 自动更新）；与本项目自动配好的 Redis + OPcache + 直连容器 WP-Cron + Nginx `feathercache/` 目录隔离深度协同，且 `site-speed-core.php` 已内置自动避让、零冲突！ |
+| **AI 多语言语义翻译（官方搭档）** | **[EvolutionTranslate](https://github.com/evolution301/EvolutionTranslate)** | 开源 WordPress 多语言语义翻译与自动化巡检插件；本项目已在 Nginx / Apache 双层默认锁死 `wp-content/cache/evolution-translate/` 编译快照直访，并对 `/wp-json/evolutiontranslate/v1/` 配置 C 级限流与真实 IP 信任链。 |
+| **5 层纵深安全基线** | **Nginx/OpenResty + Docker/Apache + 宿主机基线 + 一键自检** | 全面封锁 `uploads/cache/*.php`、`.env/.git/.sql/.bak/xmlrpc.php`/公网 `wp-cron.php`；强制 `docker exec -u www-data` 杜绝 `root:root` 缓存写炸；Docker `no-new-privileges` + 内存/进程限额 + `mod_remoteip` 真实 IP 还原；内置 `07_harden_host.py`（SSH 仅密钥/Fail2ban/600 权限/UFW CF 源站锁）与 `06_verify_site.py --security-audit` 一键安全自检。 |
 
 ---
 
@@ -90,13 +92,22 @@ wp-vps-migration-kit/
 │   ├── 02-source-host-guides.md       # Cloudways / Hostinger / SiteGround 找账号指引
 │   ├── 03-troubleshooting.md          # 常见报错 1 分钟急救表
 │   └── 04-speed-optimization-playbook.md # 95-100分提速心法（Redis/OPcache/robots/WebP/防踩坑）
-├── scripts/                           # 7 个模块化 Python 自动化执行脚本
+├── scripts/                           # 8 个模块化 Python 自动化执行、宿主机加固与安全自检脚本
+├── tests/                             # 零网络本地回归与安全红线门禁测试（python -X utf8 tests/test_kit.py）
 └── wp-opt-mu-plugin/                  # 通用脱敏版 WordPress 性能与安全优化核心
 ```
 
 ---
 
-## 五、安全承诺
+## 五、安全承诺与上线一键自检
 
-- 你的所有密码、IP、Cloudflare Token **只保存在你本地电脑的 `.env` 文件中**（已被 `.gitignore` 严格排除）。
+- 你的所有密码、IP、Cloudflare Token **只保存在你本地电脑的 `.env` 文件中**（已被 `.gitignore` 严格排除，宿主机凭据与数据库备份隔离在 `/opt/wp-backups/<域名>/` 且锁定 `600`/`700` 权限）。
 - 迁移模式对 **Hostinger / Cloudways / SiteGround 老主机全程只读**，绝不删除老主机任何文件，切流前可预览验证，不满意随时 10 秒切回老主机。
+- 上线后可随时运行两道安全命令自查：
+  ```powershell
+  # 一键安全自检（验 uploads/*.php 403、cache/config.php 403/0B、零 root 缓存目录、零公网 DB/Redis 端口、WP-Cron 200 与缓存 HIT）
+  python -X utf8 scripts/06_verify_site.py --security-audit
+
+  # 宿主机安全基线体检（默认只检不改；确认 SSH 公钥就绪后加 --apply 启用 SSH 仅密钥 + Fail2ban + 凭据 600；加 --fix-root-cron 自动修复危险 root cron）
+  python -X utf8 scripts/07_harden_host.py
+  ```

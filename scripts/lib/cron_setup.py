@@ -53,6 +53,41 @@ def build_wp_cron_d(domain: str, site_port: int) -> str:
     )
 
 
+def build_docker_wp_exec_cmd(container_name: str, wp_args: str) -> str:
+    """构造宿主机维护任务调用 WordPress 容器内 WP-CLI / PHP 的唯一合法命令（强制 -u www-data）。
+
+    红线原因：若以 root 执行 docker exec <container> wp/php，WordPress/EvolutionCache 会在
+    wp-content/cache/feathercache/{d,m,index} 下创建 root:root 属主目录，导致后续 Apache
+    www-data 无法写入页面缓存（静默全站 MISS）。
+    """
+    cname = (container_name or "").strip()
+    if not cname or not re.fullmatch(r"[a-zA-Z0-9_.-]+", cname):
+        raise ValueError(f"非法容器名：{container_name}")
+    args = (wp_args or "").strip()
+    if not args:
+        raise ValueError("维护命令参数不能为空")
+    return f"docker exec -u www-data {cname} {args}"
+
+
+def build_wp_maint_cron_d(
+    domain: str,
+    container_name: str,
+    wp_command: str = "wp cron event run --due-now --path=/var/www/html",
+    schedule: str = "15 4 * * *",
+) -> str:
+    """生成宿主机定时维护 /etc/cron.d/ 模板：强制 docker exec -u www-data + flock 防重入。"""
+    slug = safe_cron_slug(domain)
+    lock_file = f"/run/wp-maint-{slug}.lock"
+    log_file = f"/opt/wp-site/{domain}/maint-last.log"
+    exec_cmd = build_docker_wp_exec_cmd(container_name, wp_command)
+    return (
+        f"# Managed by wp-vps-migration-kit host maintenance for {domain} (strict -u www-data)\n"
+        "SHELL=/bin/bash\n"
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+        f"{schedule} root /usr/bin/flock -n {lock_file} /bin/sh -c '{exec_cmd} > \"{log_file}\" 2>&1'\n"
+    )
+
+
 def read_site_port(vps, domain: str, fallback: int = 8080) -> int:
     """从服务器 /opt/wp-site/<域名>/credentials.env 读取该站自动分配的本地端口。"""
     site_dir = f"/opt/wp-site/{domain}"

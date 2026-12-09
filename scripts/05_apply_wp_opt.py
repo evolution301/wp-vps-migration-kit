@@ -36,14 +36,19 @@ def main() -> int:
     print(f"=== 开始部署 WordPress 代码级优化包 | 站点: {cfg.domain} ===\n")
 
     with RemoteSSH(cfg.vps_host, cfg.vps_port, cfg.vps_user, cfg.vps_pass, cfg.vps_key_path) as vps:
-        # 1. 上传通用 mu-plugin 并语法校验
-        print("[1/4] 正在上传通用优化模块 site-speed-core.php 并执行语法校验...")
+        # 1. 上传通用 mu-plugin，先对齐 www-data 属主（顺手修复潜在的 root 脏缓存目录），再强制以 -u www-data 做 php -l 语法校验
+        print("[1/4] 正在上传通用优化模块 site-speed-core.php 并以 www-data 身份执行语法校验...")
         vps.run(f"mkdir -p {shlex.quote(site_dir)}/html/wp-content/mu-plugins", check=True)
         remote_mu = f"{site_dir}/html/wp-content/mu-plugins/site-speed-core.php"
         vps.put_file(local_mu, remote_mu)
+        vps.run(
+            f"docker exec {safe}-web sh -c '"
+            f"chown -R www-data:www-data /var/www/html/wp-content/mu-plugins && "
+            f"([ -d /var/www/html/wp-content/cache ] && chown -R www-data:www-data /var/www/html/wp-content/cache || true)'",
+            check=True,
+        )
         lint = vps.run(
-            f"docker exec {safe}-web sh -c 'php -l /var/www/html/wp-content/mu-plugins/site-speed-core.php && "
-            f"chown -R www-data:www-data /var/www/html/wp-content/mu-plugins'",
+            f"docker exec -u www-data {safe}-web php -l /var/www/html/wp-content/mu-plugins/site-speed-core.php",
             check=True,
         )
         print(f"  OK  {lint.stdout}")
